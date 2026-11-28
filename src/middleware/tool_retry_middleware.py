@@ -132,6 +132,21 @@ HEDGED_TOOLS = frozenset(
 )
 HEDGE_AFTER_SECONDS = 5.0
 
+FILESYSTEM_TOOL = "langchainDocs_query_docs_filesystem_docs_by_lang_chain"
+TIMEOUT_MARKERS = ("timed out", "timeout")
+DOCS_TIMEOUT_ERROR = "Docs command timed out"
+
+
+class HedgedTimeoutError(Exception):
+    """Both the original docs call and its hedged duplicate timed out.
+
+    Prod (Nov 21-28): when the duplicate of a docs filesystem command times
+    out too, the command itself is too slow for the docs server (broad
+    ``rg ... /`` or multi-pattern rg with pipes); ~39% of timeout-wasted
+    seconds came from commands where every attempt timed out. Retrying those
+    only adds another 10-15s, so they go straight back to the model.
+    """
+
 
 class ToolRetryMiddleware(AgentMiddleware[AgentState]):
     """Retry transient tool failures and return model-readable errors."""
@@ -183,6 +198,61 @@ class ToolRetryMiddleware(AgentMiddleware[AgentState]):
     def _is_no_results(self, error: Exception) -> bool:
         text = self._error_text(error).lower()
         return any(marker in text for marker in NO_RESULTS_MARKERS)
+
+    def _is_timeout(self, error: BaseException) -> bool:
+        text = (str(error) or error.__class__.__name__).lower()
+        return any(marker in text for marker in TIMEOUT_MARKERS)
+
+    def _timed_out_before(self, request: ToolCallRequest) -> bool:
+        """True if this exact docs command already timed out in this thread."""
+        state = request.state
+        messages = state.get("messages", []) if isinstance(state, dict) else []
+        if not messages:
+            return False
+        name = self._tool_name(request)
+        args = request.tool_call.get("args", {})
+        timed_out_ids = set()
+        for message in messages:
+            if isinstance(message, ToolMessage) and isinstance(message.content, str):
+                if DOCS_TIMEOUT_ERROR in message.content:
+                    timed_out_ids.add(message.tool_call_id)
+        if not timed_out_ids:
+            return False
+        for message in messages:
+            for call in getattr(message, "tool_calls", None) or []:
+                if (
+                    call.get("id") in timed_out_ids
+                    and call.get("name") == name
+                    and call.get("args") == args
+                ):
+                    return True
+        return False
+
+    def _docs_timeout_message(
+        self, request: ToolCallRequest, repeated: bool = False
+    ) -> ToolMessage:
+        message = "The command exceeded the docs server's 10-second limit."
+        if repeated:
+            message = (
+                "This exact command already timed out earlier in this "
+                "conversation, so it was not run again."
+            )
+        return self._tool_message(
+            request,
+            json.dumps(
+                {
+                    "error": DOCS_TIMEOUT_ERROR,
+                    "message": message,
+                    "command": request.tool_call["args"].get("command", "")[:120],
+                    "tool": self._tool_name(request),
+                    "suggestion": (
+                        "Scope rg to a specific folder or file (not /), use one "
+                        "simple pattern without extra pipes, or use "
+                        "langchainDocs_search_docs_by_lang_chain."
+                    ),
+                }
+            ),
+        )
 
     def _is_retryable(self, error: Exception) -> bool:
         text = self._error_text(error).lower()
@@ -250,6 +320,12 @@ class ToolRetryMiddleware(AgentMiddleware[AgentState]):
                         return task.result()
                     error = error or task.exception()
             assert error is not None
+            errors = [task.exception() for task in (first, second)]
+            if all(
+                err is not None and self._is_timeout(err)  # type: ignore[arg-type]
+                for err in errors
+            ):
+                raise HedgedTimeoutError(self._error_text(error)) from error  # type: ignore[arg-type]
             raise error
         finally:
             for task in (first, second):
@@ -278,6 +354,12 @@ class ToolRetryMiddleware(AgentMiddleware[AgentState]):
                         }
                     )
 
+        if self._tool_name(request) == FILESYSTEM_TOOL and self._timed_out_before(
+            request
+        ):
+            logger.info("Skipping docs filesystem command that already timed out")
+            return self._docs_timeout_message(request, repeated=True)
+
         last_error: Exception | None = None
 
         for attempt in range(1, self.max_attempts + 1):
@@ -295,34 +377,14 @@ class ToolRetryMiddleware(AgentMiddleware[AgentState]):
                     return self._tool_message(request, "No results found.")
 
                 if (
-                    tool_name
-                    == "langchainDocs_query_docs_filesystem_docs_by_lang_chain"
-                    and any(
-                        marker in self._error_text(error).lower()
-                        for marker in ("timed out", "timeout")
+                    tool_name == FILESYSTEM_TOOL
+                    and self._is_timeout(error)
+                    and (
+                        isinstance(error, HedgedTimeoutError)
+                        or attempt >= min(2, self.max_attempts)
                     )
-                    and attempt >= min(2, self.max_attempts)
                 ):
-                    return self._tool_message(
-                        request,
-                        json.dumps(
-                            {
-                                "error": "Docs command timed out",
-                                "message": (
-                                    "The command exceeded the docs server's "
-                                    "10-second limit."
-                                ),
-                                "command": request.tool_call["args"].get("command", "")[
-                                    :120
-                                ],
-                                "tool": tool_name,
-                                "suggestion": (
-                                    "Scope rg to a specific folder or file, or use "
-                                    "langchainDocs_search_docs_by_lang_chain."
-                                ),
-                            }
-                        ),
-                    )
+                    return self._docs_timeout_message(request)
 
                 if self._is_retryable(error) and attempt < self.max_attempts:
                     delay = self.initial_delay * (self.backoff_factor ** (attempt - 1))
