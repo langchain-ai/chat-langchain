@@ -167,6 +167,150 @@ def test_repair_precedes_model_fallback():
         node.func.id if isinstance(node, ast.Call) else node.id
         for node in assignment.value.elts
     ]
-    assert names.index("ToolNameRepairMiddleware") < names.index(
-        "model_fallback_middleware"
+    assert (
+        names.index("ToolNameRepairMiddleware")
+        < names.index("ResearchBudgetMiddleware")
+        < names.index("model_fallback_middleware")
     )
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("batches", [0, 3, 4, 5])
+@pytest.mark.parametrize("block_system", [False, True])
+def test_research_budget_preserves_tools_until_limit(
+    asynchronous, batches, block_system
+):
+    from langchain.agents.middleware import ModelRequest, ModelResponse
+    from langchain_core.messages import SystemMessage
+
+    from src.middleware.tool_name_repair_middleware import ResearchBudgetMiddleware
+
+    messages = [HumanMessage("Earlier")]
+    messages.extend(call(DOCS, f"old-{i}") for i in range(5))
+    messages.append(HumanMessage("Current"))
+    for i in range(batches):
+        batch = call(DOCS, i)
+        batch.tool_calls.append({**batch.tool_calls[0], "id": f"parallel-{i}"})
+        messages.extend([batch, AIMessage("Progress")])
+    system = [{"type": "text", "text": "Original"}] if block_system else "Original"
+    tools = [{"name": DOCS}]
+    request = ModelRequest(
+        model=RecordingModel(responses=[]),
+        messages=messages,
+        tools=tools,
+        tool_choice="auto",
+        system_message=SystemMessage(system),
+    )
+    answer = AIMessage("Grounded answer")
+
+    def handler(current):
+        if batches < 4:
+            assert current is request
+            assert current.tools == tools
+            assert current.tool_choice == "auto"
+        else:
+            assert current.tools == []
+            assert current.tool_choice is None
+            assert "Original" in current.system_message.text
+            assert "gathered results" in current.system_message.text
+            assert current.messages == messages
+        return ModelResponse(result=[answer])
+
+    async def ahandler(current):
+        return handler(current)
+
+    middleware = ResearchBudgetMiddleware()
+    response = (
+        asyncio.run(middleware.awrap_model_call(request, ahandler))
+        if asynchronous
+        else middleware.wrap_model_call(request, handler)
+    )
+    assert response.result == [answer]
+    assert request.tools == tools
+    assert request.tool_choice == "auto"
+    assert request.system_message.content == system
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("ignores_disabled_tools", [False, True])
+@pytest.mark.parametrize("summarize", [False, True])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_research_budget_finishes_without_a_fifth_batch(
+    asynchronous, ignores_disabled_tools, summarize, fallback
+):
+    from langchain_core.runnables import RunnableLambda
+
+    from src.middleware.model_fallback_middleware import (
+        RepairingModelFallbackMiddleware,
+    )
+    from src.middleware.summarization_middleware import CustomSummarizationMiddleware
+    from src.middleware.tool_name_repair_middleware import ResearchBudgetMiddleware
+
+    executed = []
+    summaries = []
+
+    def read(query: str) -> str:
+        executed.append(query)
+        return "LangGraph documentation"
+
+    def summary(value):
+        summaries.append(value)
+        return AIMessage("Previous conversation")
+
+    final = call(DOCS, 4) if ignores_disabled_tools else AIMessage("Grounded answer")
+    responses = []
+    for i in range(4):
+        batch = call(DOCS, i)
+        batch.tool_calls.append({**batch.tool_calls[0], "id": f"parallel-{i}"})
+        responses.append(batch)
+    model = RecordingModel(responses=[*responses, final])
+    middleware = []
+    if summarize:
+        middleware.append(
+            CustomSummarizationMiddleware(
+                model=model,
+                summary_model=RunnableLambda(summary),
+                trigger=("messages", 2),
+                keep=("messages", 1),
+            )
+        )
+    middleware.extend([ToolNameRepairMiddleware(), ResearchBudgetMiddleware()])
+    if fallback:
+
+        class UnavailableModel(RecordingModel):
+            def _generate(self, *args, **kwargs):
+                raise RuntimeError("Provider unavailable")
+
+        middleware.append(RepairingModelFallbackMiddleware(model))
+        model = UnavailableModel(responses=[])
+    graph = create_agent(
+        model=model,
+        tools=[StructuredTool.from_function(read, name=DOCS, description="Read docs")],
+        middleware=middleware,
+    )
+    history = [
+        HumanMessage("Earlier"),
+        AIMessage("Earlier answer"),
+        HumanMessage("Find docs"),
+    ]
+    inputs = {"messages": history}
+    state = (
+        asyncio.run(graph.ainvoke(inputs, {"recursion_limit": 30}))
+        if asynchronous
+        else graph.invoke(inputs, {"recursion_limit": 30})
+    )
+    assert len(executed) == 8
+    assert len([m for m in state["messages"] if isinstance(m, ToolMessage)]) == 8
+    answer = state["messages"][-1]
+    assert isinstance(answer, AIMessage)
+    assert not answer.tool_calls
+    assert not answer.invalid_tool_calls
+    assert answer.text == (
+        "The available documentation is insufficient to answer this question."
+        if ignores_disabled_tools
+        else "Grounded answer"
+    )
+    if summarize:
+        assert summaries
+        assert any("summary of the conversation" in m.text for m in state["messages"])
+        assert all("Find docs" not in str(value) for value in summaries)

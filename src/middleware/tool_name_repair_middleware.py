@@ -66,6 +66,27 @@ def _repair_name(name: str, names: set[str]) -> str:
     return next(iter(matches)) if len(matches) == 1 else name
 
 
+def _tool_free_request(request: ModelRequest, instruction: str) -> ModelRequest:
+    """Disable tools and append the final-answer instruction."""
+    content = request.system_message.content if request.system_message else ""
+    blocks: list[str | dict] = (
+        [{"type": "text", "text": content}]
+        if isinstance(content, str)
+        else list(content)
+    )
+    blocks.append(
+        {
+            "type": "text",
+            "text": instruction,
+        }
+    )
+    return request.override(
+        tools=[],
+        tool_choice=None,
+        system_message=SystemMessage(content=blocks),
+    )
+
+
 class ToolNameRepairMiddleware(AgentMiddleware):
     """Repair tool names and finish without tools after two identical rejections."""
 
@@ -106,22 +127,9 @@ class ToolNameRepairMiddleware(AgentMiddleware):
         )
 
     def _final_request(self, request: ModelRequest) -> ModelRequest:
-        content = request.system_message.content if request.system_message else ""
-        blocks: list[str | dict] = (
-            [{"type": "text", "text": content}]
-            if isinstance(content, str)
-            else list(content)
-        )
-        blocks.append(
-            {
-                "type": "text",
-                "text": "Documentation tool calls repeatedly failed. Answer using the results already gathered; if insufficient, explain that you could not retrieve the needed documentation.",
-            }
-        )
-        return request.override(
-            tools=[],
-            tool_choice=None,
-            system_message=SystemMessage(content=blocks),
+        return _tool_free_request(
+            request,
+            "Documentation tool calls repeatedly failed. Answer using the results already gathered; if insufficient, explain that you could not retrieve the needed documentation.",
         )
 
     def _final_response(self, response: ModelResponse) -> ModelResponse:
@@ -161,3 +169,60 @@ class ToolNameRepairMiddleware(AgentMiddleware):
         if self._needs_final(request, response):
             return self._final_response(await handler(self._final_request(request)))
         return response
+
+
+class ResearchBudgetMiddleware(AgentMiddleware):
+    """Finish each user turn after at most four tool-calling batches."""
+
+    def _at_limit(self, request: ModelRequest) -> bool:
+        batches = 0
+        for message in request.messages:
+            if isinstance(message, HumanMessage):
+                batches = 0
+            elif isinstance(message, AIMessage) and message.tool_calls:
+                batches += 1
+        return batches >= 4
+
+    def _final_request(self, request: ModelRequest) -> ModelRequest:
+        return _tool_free_request(
+            request,
+            "The research budget is exhausted. Answer now using only gathered results. "
+            "Plainly identify missing documentation and give a grounded partial answer; "
+            "ask one specific clarifying question if needed. Do not request more tools.",
+        )
+
+    def _final_response(self, response: ModelResponse) -> ModelResponse:
+        if any(
+            isinstance(message, AIMessage)
+            and (message.tool_calls or message.invalid_tool_calls)
+            for message in response.result
+        ):
+            return replace(
+                response,
+                result=[
+                    AIMessage(
+                        content="The available documentation is insufficient to answer this question."
+                    )
+                ],
+            )
+        return response
+
+    def wrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], ModelResponse],
+    ) -> ModelResponse:
+        """Preserve research tools below the budget and finalize at the limit."""
+        if self._at_limit(request):
+            return self._final_response(handler(self._final_request(request)))
+        return handler(request)
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+    ) -> ModelResponse:
+        """Preserve research tools below the budget and finalize at the limit."""
+        if self._at_limit(request):
+            return self._final_response(await handler(self._final_request(request)))
+        return await handler(request)

@@ -16,6 +16,14 @@ class CustomSummarizationMiddleware(SummarizationMiddleware):
         super().__init__(*args, **kwargs)
         self.summary_model = summary_model
 
+    def _determine_cutoff_index(self, messages: list[AnyMessage]) -> int:
+        """Keep the current turn intact so summarization cannot reset its budget."""
+        cutoff = super()._determine_cutoff_index(messages)
+        for index in range(len(messages) - 1, -1, -1):
+            if isinstance(messages[index], HumanMessage):
+                return min(cutoff, index)
+        return 0
+
     def _first_human_message(self, messages: list[AnyMessage]) -> AnyMessage | None:
         """Return the first HumanMessage in the thread, if any."""
         for m in messages:
