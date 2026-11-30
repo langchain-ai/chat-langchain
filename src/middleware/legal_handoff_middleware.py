@@ -1,15 +1,4 @@
-"""Hand legal and contract questions to a person instead of answering them.
-
-The docs agent has no authority to confirm what a DPA, SCC, BAA, or contract
-covers, or whether a customer's amendment is acceptable. Answers it produced
-from support articles read as legal confirmation (e.g. "the DPA covers health
-data"). This middleware runs before the guardrails classifier and the model,
-matches those topics deterministically, and returns a fixed handoff message so
-no model output can confirm or interpret legal terms.
-
-Detection is code rather than a classifier prompt because the production
-guardrails prompt is pulled from the LangSmith hub.
-"""
+"""Exclude legal questions before classification and hand them to support."""
 
 from __future__ import annotations
 
@@ -86,9 +75,11 @@ LEGAL_HANDOFF_MESSAGE = (
 
 
 class LegalHandoffState(AgentState):
-    """Extended state schema with the legal handoff flag."""
+    """Track legal exclusions and handoff delivery for the current turn."""
 
     legal_handoff: NotRequired[bool]
+    legal_handoff_items: NotRequired[list[str]]
+    legal_handoff_appended: NotRequired[bool]
 
 
 def _message_text(content: Any) -> str:
@@ -103,7 +94,7 @@ def _message_text(content: Any) -> str:
         if isinstance(block, str)
         or (isinstance(block, dict) and block.get("type") == "text")
     ]
-    return " ".join(part for part in parts if isinstance(part, str))
+    return "\n".join(part for part in parts if isinstance(part, str))
 
 
 def _legal_match(text: str) -> re.Match[str] | None:
@@ -116,9 +107,44 @@ def _legal_match(text: str) -> re.Match[str] | None:
     return None
 
 
+def _question_items(text: str) -> list[str]:
+    """Split numbered questions with continuations, then lines or sentences."""
+    starts = list(re.finditer(r"(?m)^[ \t]*(?:\d+[.)]|[-*+])\s+", text))
+    if starts:
+        boundaries = [0] + [match.start() for match in starts[1:]] + [len(text)]
+        return [text[a:b].strip() for a, b in zip(boundaries, boundaries[1:])]
+    lines = text.strip().splitlines()
+    if len(lines) > 1:
+        items: list[str] = []
+        for line in lines:
+            if not line.strip():
+                continue
+            if items and (line[0].isspace() or not items[-1].endswith(("?", ".", "!"))):
+                items[-1] += "\n" + line.strip()
+            else:
+                items.append(line.strip())
+        return items
+    return [item.strip() for item in re.split(r"(?<=[?!.])\s+", text) if item.strip()]
+
+
+def _handoff_identification(items: list[str]) -> str:
+    """Identify excluded questions without repeating their legal assertions."""
+    labels = []
+    for item in items:
+        number = re.match(r"\s*(\d+)[.)]", item)
+        match = _legal_match(item)
+        if match:
+            labels.append(
+                f"item {number[1]} ({match[0]})"
+                if number
+                else f"question about {match[0]}"
+            )
+    return "; ".join(labels)
+
+
 def is_legal_question(text: str) -> bool:
     """Return whether the text asks about legal or contract terms."""
-    return bool(_legal_match(text))
+    return any(_legal_match(item) for item in _question_items(text))
 
 
 class LegalHandoffMiddleware(AgentMiddleware[LegalHandoffState]):
@@ -130,7 +156,7 @@ class LegalHandoffMiddleware(AgentMiddleware[LegalHandoffState]):
     def before_agent(
         self, state: LegalHandoffState, runtime: Runtime
     ) -> dict[str, Any] | None:
-        """End the run with a handoff when the latest user turn is a legal question."""
+        """Exclude legal items or end wholly legal turns with a fixed handoff."""
         messages = state.get("messages", [])
         for message in reversed(messages):
             if isinstance(message, HumanMessage):
@@ -139,17 +165,113 @@ class LegalHandoffMiddleware(AgentMiddleware[LegalHandoffState]):
         else:
             return None
 
-        match = _legal_match(text)
-        if not match:
-            return None
-
-        logger.info("Legal handoff triggered by term: %s", match.group(0))
-        self._track_handoff_metadata(match.group(0))
-        return {
-            "messages": [AIMessage(content=LEGAL_HANDOFF_MESSAGE)],
-            "legal_handoff": True,
-            "jump_to": "end",
+        items = _question_items(text)
+        excluded = [item for item in items if _legal_match(item)]
+        reset = {
+            "legal_handoff": False,
+            "legal_handoff_items": [],
+            "legal_handoff_appended": False,
         }
+        updates = []
+        for message in messages:
+            if not isinstance(message, HumanMessage):
+                continue
+            history_items = _question_items(_message_text(message.content))
+            if not any(_legal_match(item) for item in history_items):
+                continue
+            safe_text = (
+                "\n".join(item for item in history_items if not _legal_match(item))
+                or "[Legal question referred to support.]"
+            )
+            content: str | list = safe_text
+            if isinstance(message.content, list):
+                content = [{"type": "text", "text": safe_text}] + [
+                    block
+                    for block in message.content
+                    if isinstance(block, dict) and block.get("type") != "text"
+                ]
+            updates.append(message.model_copy(update={"content": content}))
+        if not excluded:
+            return (
+                {**reset, "messages": updates}
+                if updates or "legal_handoff" in state
+                else None
+            )
+
+        match = _legal_match(excluded[0])
+        assert match is not None
+        term = match.group(0)
+        logger.info("Legal handoff triggered by term: %s", term)
+        self._track_handoff_metadata(term)
+        if len(excluded) == len(items):
+            return {
+                **reset,
+                "messages": [
+                    *updates,
+                    AIMessage(
+                        content=(
+                            f"Legal questions identified: {_handoff_identification(excluded)}.\n\n"
+                            + LEGAL_HANDOFF_MESSAGE
+                        )
+                    ),
+                ],
+                "legal_handoff": True,
+                "legal_handoff_items": excluded,
+                "jump_to": "end",
+            }
+
+        return {
+            **reset,
+            "messages": updates,
+            "legal_handoff_items": excluded,
+        }
+
+    @hook_config(can_jump_to=["end"])
+    async def abefore_agent(
+        self, state: LegalHandoffState, runtime: Runtime
+    ) -> dict[str, Any] | None:
+        """Apply the deterministic legal filter in asynchronous runs."""
+        return self.before_agent(state, runtime)
+
+    def after_agent(
+        self, state: LegalHandoffState, runtime: Runtime
+    ) -> dict[str, Any] | None:
+        """Append the fixed handoff once after answering the remaining questions."""
+        items = state.get("legal_handoff_items", [])
+        if (
+            not items
+            or state.get("legal_handoff")
+            or state.get("legal_handoff_appended")
+        ):
+            return None
+        messages = state.get("messages", [])
+        if not messages or not isinstance(messages[-1], AIMessage):
+            return None
+        message = messages[-1]
+        if message.tool_calls:
+            return None
+        paragraph = (
+            f"I can't answer the excluded legal questions: {_handoff_identification(items)}. "
+            "Please open a support ticket for a person from our team to handle them. "
+            "On the support portal, click **Contact support**; otherwise follow "
+            f"[How to Submit a Support Ticket]({SUPPORT_TICKET_ARTICLE_URL})."
+        )
+        content = message.content
+        updated = (
+            content + "\n\n" + paragraph
+            if isinstance(content, str)
+            else [*content, {"type": "text", "text": "\n\n" + paragraph}]
+        )
+        return {
+            "messages": [message.model_copy(update={"content": updated})],
+            "legal_handoff_appended": True,
+        }
+
+    async def aafter_agent(
+        self, state: LegalHandoffState, runtime: Runtime
+    ) -> dict[str, Any] | None:
+        """Append the deterministic handoff in asynchronous runs."""
+        return self.after_agent(state, runtime)
 
     def _track_handoff_metadata(self, term: str) -> None:
         """Mark the run so support can find handed-off conversations."""
