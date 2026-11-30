@@ -258,3 +258,135 @@ def test_hedged_call_waits_for_survivor_when_one_fails():
         )
     )
     assert result is answer
+
+
+def test_filesystem_command_timing_out_on_both_hedges_is_not_retried():
+    request = request_for(FILESYSTEM, {"command": "rg -il 'prompt | llm' / | head"})
+    calls = []
+
+    async def handler(request):
+        calls.append(request)
+        await asyncio.sleep(0.05)
+        raise RuntimeError("Command timed out")
+
+    result = asyncio.run(
+        ToolRetryMiddleware(initial_delay=0, hedge_after=0.01).awrap_tool_call(
+            request, handler
+        )
+    )
+
+    assert len(calls) == 2  # original + hedge, no second attempt
+    payload = json.loads(result.content)
+    assert payload["error"] == "Docs command timed out"
+    assert "not /" in payload["suggestion"]
+
+
+def test_filesystem_stalled_once_still_retried_when_hedge_fails_otherwise():
+    request = request_for(FILESYSTEM, {"command": "cat /oss/python/langgraph/overview.mdx"})
+    answer = ToolMessage(content="page text", tool_call_id="docs-call")
+    calls = []
+
+    async def handler(request):
+        calls.append(request)
+        if len(calls) == 1:
+            await asyncio.sleep(0.05)
+            raise RuntimeError("Command timed out")
+        if len(calls) == 2:
+            raise RuntimeError("502 Bad Gateway")
+        return answer
+
+    result = asyncio.run(
+        ToolRetryMiddleware(initial_delay=0, hedge_after=0.01).awrap_tool_call(
+            request, handler
+        )
+    )
+
+    assert result is answer
+    assert len(calls) == 3
+
+
+def _thread_with_timeout(name, args):
+    from langchain_core.messages import AIMessage
+
+    timed_out = json.dumps({"error": "Docs command timed out", "command": "x"})
+    return {
+        "messages": [
+            AIMessage(
+                content="",
+                tool_calls=[{"name": name, "args": args, "id": "earlier", "type": "tool_call"}],
+            ),
+            ToolMessage(content=timed_out, tool_call_id="earlier", name=name),
+        ]
+    }
+
+
+def test_repeat_of_timed_out_filesystem_command_is_skipped():
+    args = {"command": "rg -n 'pipe|named as' / | head"}
+    request = ToolCallRequest(
+        tool_call={"name": FILESYSTEM, "args": args, "id": "docs-call", "type": "tool_call"},
+        tool=None,
+        state=_thread_with_timeout(FILESYSTEM, args),
+        runtime=None,
+    )
+    calls = []
+
+    async def handler(request):
+        calls.append(request)
+        return ToolMessage(content="never", tool_call_id="docs-call")
+
+    result = asyncio.run(
+        ToolRetryMiddleware(initial_delay=0).awrap_tool_call(request, handler)
+    )
+
+    assert calls == []
+    payload = json.loads(result.content)
+    assert payload["error"] == "Docs command timed out"
+    assert "already timed out" in payload["message"]
+    assert result.tool_call_id == "docs-call"
+
+
+def test_different_filesystem_command_runs_after_earlier_timeout():
+    earlier = {"command": "rg -n 'pipe' / | head"}
+    request = ToolCallRequest(
+        tool_call={
+            "name": FILESYSTEM,
+            "args": {"command": "rg -n 'pipe' /oss/python/langchain"},
+            "id": "docs-call",
+            "type": "tool_call",
+        },
+        tool=None,
+        state=_thread_with_timeout(FILESYSTEM, earlier),
+        runtime=None,
+    )
+    answer = ToolMessage(content="matches", tool_call_id="docs-call")
+
+    async def handler(request):
+        return answer
+
+    result = asyncio.run(
+        ToolRetryMiddleware(initial_delay=0).awrap_tool_call(request, handler)
+    )
+
+    assert result is answer
+
+
+def test_search_timeouts_on_both_hedges_still_retry():
+    request = request_for(SEARCH, {"query": "LangGraph persistence"})
+    answer = ToolMessage(content="Found documentation", tool_call_id="docs-call")
+    calls = []
+
+    async def handler(request):
+        calls.append(request)
+        if len(calls) <= 2:
+            await asyncio.sleep(0.05)
+            raise RuntimeError("Request timed out")
+        return answer
+
+    result = asyncio.run(
+        ToolRetryMiddleware(initial_delay=0, hedge_after=0.01).awrap_tool_call(
+            request, handler
+        )
+    )
+
+    assert result is answer
+    assert len(calls) == 3
