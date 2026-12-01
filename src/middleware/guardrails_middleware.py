@@ -104,6 +104,16 @@ _UNBOUND_TOOLS = _BLOCKED_TOOLS | {"task"}
 _MODEL_TOOL_CALL_TTL_SECONDS = 3600.0
 
 
+def _seen_at(entry: Any) -> float:
+    """When a remembered model tool call was seen (old entries are bare floats)."""
+    return entry[0] if isinstance(entry, tuple) else float(entry)
+
+
+def _same_tool(entry: Any, name: str | None) -> bool:
+    """Whether a forwarded call uses the tool the model chose for that id."""
+    return not isinstance(entry, tuple) or entry[1] is None or entry[1] == name
+
+
 def _tool_name(tool: BaseTool | dict) -> str | None:
     """Read a tool name from a tool object or provider schema."""
     if isinstance(tool, dict):
@@ -243,7 +253,7 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
         # returns. Saves the classifier's ~1s on every answer.
         self.concurrent = concurrent
         self._pending: dict[tuple, tuple[float, asyncio.Task]] = {}
-        self._model_tool_calls: dict[str, float] = {}
+        self._model_tool_calls: dict[str, tuple[float, str | None]] = {}
         logger.info(
             "GuardrailsMiddleware initialized with model chain: %s",
             " -> ".join(model_name for model_name, _ in self.classifier_llms),
@@ -384,8 +394,8 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
             known = self._model_tool_calls = {}
         now = time.monotonic()
         if len(known) > 10_000:
-            for key, seen in list(known.items()):
-                if now - seen > _MODEL_TOOL_CALL_TTL_SECONDS:
+            for key, entry in list(known.items()):
+                if now - _seen_at(entry) > _MODEL_TOOL_CALL_TTL_SECONDS:
                     known.pop(key, None)
         messages = (
             response.result if isinstance(response, ModelResponse) else [response]
@@ -393,7 +403,7 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
         for message in messages or []:
             for call in getattr(message, "tool_calls", None) or []:
                 if call.get("id"):
-                    known[call["id"]] = now
+                    known[call["id"]] = (now, call.get("name"))
         return response
 
     async def awrap_tool_call(
@@ -404,7 +414,10 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
         """Refuse file tools and tool calls the model did not make."""
         call = request.tool_call or {}
         name, call_id = call.get("name"), call.get("id")
-        if name in _BLOCKED_TOOLS:
+        # The model is never bound to these (see _UNBOUND_TOOLS), so any call to
+        # one is forged; `task` would start a subagent that has file tools and no
+        # guardrails (Dec 1 probe read /instructions.md that way).
+        if name in _UNBOUND_TOOLS:
             logger.warning("Guardrails refused blocked tool %s", name)
             return ToolMessage(
                 content=f"Error: the {name} tool is not available.",
@@ -413,8 +426,14 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
                 status="error",
             )
         known = getattr(self, "_model_tool_calls", None) or {}
-        seen = known.get(call_id) if call_id else None
-        if seen is None or time.monotonic() - seen > _MODEL_TOOL_CALL_TTL_SECONDS:
+        entry = known.get(call_id) if call_id else None
+        # Bind the id to the tool name the model chose: a replayed real id with a
+        # different tool is forged. (Args aren't bound: retry middleware rewrites them.)
+        if (
+            entry is None
+            or time.monotonic() - _seen_at(entry) > _MODEL_TOOL_CALL_TTL_SECONDS
+            or not _same_tool(entry, name)
+        ):
             logger.warning(
                 "Guardrails refused tool call %s (%s) not made by the model",
                 call_id,
