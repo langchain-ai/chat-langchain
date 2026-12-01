@@ -7,6 +7,8 @@ from langchain_core.messages import AnyMessage, HumanMessage
 from langchain_core.messages.utils import get_buffer_string
 from langchain_core.runnables import Runnable
 
+from src.middleware.legal_handoff_middleware import filter_legal_messages
+
 
 class CustomSummarizationMiddleware(SummarizationMiddleware):
     """Use a custom runnable for summary generation."""
@@ -37,7 +39,7 @@ class CustomSummarizationMiddleware(SummarizationMiddleware):
         if first_human is not None and first_human not in trimmed_messages:
             trimmed_messages = [first_human, *trimmed_messages]
 
-        formatted_messages = get_buffer_string(trimmed_messages)
+        formatted_messages = get_buffer_string(filter_legal_messages(trimmed_messages))
 
         try:
             response = self.summary_model.invoke(
@@ -62,7 +64,7 @@ class CustomSummarizationMiddleware(SummarizationMiddleware):
         if first_human is not None and first_human not in trimmed_messages:
             trimmed_messages = [first_human, *trimmed_messages]
 
-        formatted_messages = get_buffer_string(trimmed_messages)
+        formatted_messages = get_buffer_string(filter_legal_messages(trimmed_messages))
 
         try:
             response = await self.summary_model.ainvoke(

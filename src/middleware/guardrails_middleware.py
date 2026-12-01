@@ -25,6 +25,7 @@ from langgraph.runtime import Runtime
 from langsmith import Client
 from typing_extensions import NotRequired, TypedDict
 
+from src.middleware.legal_handoff_middleware import filter_legal_messages
 from src.prompts.guardrails_prompts import (
     fallback_rejection_message as _FALLBACK_REJECTION_MESSAGE,
 )
@@ -643,6 +644,7 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
 
     async def _classify_query(self, messages: list) -> GuardrailsDecision:
         """Classify query or raise GuardrailsClassificationError after retries."""
+        messages = filter_legal_messages(messages)
         # Extract the current query (last human message)
         current_message = None
         current_query = None
