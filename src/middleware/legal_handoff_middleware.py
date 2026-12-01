@@ -4,10 +4,17 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import langsmith as ls
-from langchain.agents.middleware import AgentMiddleware, AgentState, hook_config
+from langchain.agents.middleware import (
+    AgentMiddleware,
+    AgentState,
+    ModelRequest,
+    ModelResponse,
+    hook_config,
+)
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.runtime import Runtime
 from typing_extensions import NotRequired
@@ -147,6 +154,30 @@ def is_legal_question(text: str) -> bool:
     return any(_legal_match(item) for item in _question_items(text))
 
 
+def filter_legal_messages(messages: list) -> list:
+    """Return a model-facing view with legal items removed from human messages."""
+    filtered = list(messages)
+    for index, message in enumerate(messages):
+        if not isinstance(message, HumanMessage):
+            continue
+        items = _question_items(_message_text(message.content))
+        if not any(_legal_match(item) for item in items):
+            continue
+        safe_text = (
+            "\n".join(item for item in items if not _legal_match(item))
+            or "[Legal question referred to support.]"
+        )
+        content: str | list = safe_text
+        if isinstance(message.content, list):
+            content = [{"type": "text", "text": safe_text}] + [
+                block
+                for block in message.content
+                if isinstance(block, dict) and block.get("type") != "text"
+            ]
+        filtered[index] = message.model_copy(update={"content": content})
+    return filtered
+
+
 class LegalHandoffMiddleware(AgentMiddleware[LegalHandoffState]):
     """Return a fixed handoff for legal and contract questions."""
 
@@ -172,31 +203,8 @@ class LegalHandoffMiddleware(AgentMiddleware[LegalHandoffState]):
             "legal_handoff_items": [],
             "legal_handoff_appended": False,
         }
-        updates = []
-        for message in messages:
-            if not isinstance(message, HumanMessage):
-                continue
-            history_items = _question_items(_message_text(message.content))
-            if not any(_legal_match(item) for item in history_items):
-                continue
-            safe_text = (
-                "\n".join(item for item in history_items if not _legal_match(item))
-                or "[Legal question referred to support.]"
-            )
-            content: str | list = safe_text
-            if isinstance(message.content, list):
-                content = [{"type": "text", "text": safe_text}] + [
-                    block
-                    for block in message.content
-                    if isinstance(block, dict) and block.get("type") != "text"
-                ]
-            updates.append(message.model_copy(update={"content": content}))
         if not excluded:
-            return (
-                {**reset, "messages": updates}
-                if updates or "legal_handoff" in state
-                else None
-            )
+            return reset if "legal_handoff" in state else None
 
         match = _legal_match(excluded[0])
         assert match is not None
@@ -207,7 +215,6 @@ class LegalHandoffMiddleware(AgentMiddleware[LegalHandoffState]):
             return {
                 **reset,
                 "messages": [
-                    *updates,
                     AIMessage(
                         content=(
                             f"Legal questions identified: {_handoff_identification(excluded)}.\n\n"
@@ -222,7 +229,6 @@ class LegalHandoffMiddleware(AgentMiddleware[LegalHandoffState]):
 
         return {
             **reset,
-            "messages": updates,
             "legal_handoff_items": excluded,
         }
 
@@ -232,6 +238,26 @@ class LegalHandoffMiddleware(AgentMiddleware[LegalHandoffState]):
     ) -> dict[str, Any] | None:
         """Apply the deterministic legal filter in asynchronous runs."""
         return self.before_agent(state, runtime)
+
+    def wrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], ModelResponse],
+    ) -> ModelResponse:
+        """Filter legal items for this model call without editing thread state."""
+        return handler(
+            request.override(messages=filter_legal_messages(request.messages))
+        )
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+    ) -> ModelResponse:
+        """Filter legal items for this asynchronous model call."""
+        return await handler(
+            request.override(messages=filter_legal_messages(request.messages))
+        )
 
     def after_agent(
         self, state: LegalHandoffState, runtime: Runtime
@@ -288,5 +314,6 @@ __all__ = [
     "LEGAL_HANDOFF_MESSAGE",
     "SUPPORT_TICKET_ARTICLE_URL",
     "LegalHandoffMiddleware",
+    "filter_legal_messages",
     "is_legal_question",
 ]

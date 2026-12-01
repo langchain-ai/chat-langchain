@@ -10,6 +10,7 @@ from src.middleware.legal_handoff_middleware import (
     LEGAL_HANDOFF_MESSAGE,
     SUPPORT_TICKET_ARTICLE_URL,
     LegalHandoffMiddleware,
+    filter_legal_messages,
     is_legal_question,
 )
 
@@ -157,9 +158,12 @@ def test_handoff_only_uses_latest_human_message():
         ]
     }
     result = LegalHandoffMiddleware().before_agent(state, runtime=None)
-    assert "jump_to" not in result
-    assert result["legal_handoff_items"] == []
-    assert result["messages"][0].content == "[Legal question referred to support.]"
+    assert result is None
+    assert state["messages"][0].content == "Can you sign our SCCs?"
+    assert (
+        filter_legal_messages(state["messages"])[0].content
+        == "[Legal question referred to support.]"
+    )
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -182,8 +186,7 @@ def test_mixed_questionnaire_answers_safe_items_and_resets(asynchronous):
     class Observe(AgentMiddleware):
         def before_agent(self, state, runtime):
             text = "\n".join(str(m.content) for m in state["messages"])
-            assert legal not in text
-            assert "patient records" not in text
+            assert legal in text
             for item in safe:
                 assert item in text
             seen.append(text)
@@ -221,6 +224,15 @@ def test_mixed_questionnaire_answers_safe_items_and_resets(asynchronous):
 
     result = invoke([HumanMessage(content=query), HumanMessage(content=query)])
     assert "model" in seen
+    assert [m.content for m in result["messages"] if isinstance(m, HumanMessage)] == [
+        query,
+        query,
+    ]
+    assert [
+        m.content
+        for m in graph.get_state(config).values["messages"]
+        if isinstance(m, HumanMessage)
+    ] == [query, query]
     answer = result["messages"][-1].content
     assert answer.startswith("LangSmith product answers.")
     assert "item 10 (DPA)" in answer
@@ -230,6 +242,7 @@ def test_mixed_questionnaire_answers_safe_items_and_resets(asynchronous):
     result = invoke([HumanMessage(content="How do I stream LangSmith results?")])
     assert result["messages"][-1].content == "LangSmith product answers."
     assert result["legal_handoff_items"] == []
+    assert result["messages"][0].content == query
 
 
 @pytest.mark.parametrize(
@@ -241,15 +254,17 @@ def test_mixed_questionnaire_answers_safe_items_and_resets(asynchronous):
     ],
 )
 def test_multiple_legal_items_are_removed(query, excluded):
-    result = LegalHandoffMiddleware().before_agent(
-        {"messages": [HumanMessage(content=query, id="request")]}, None
-    )
+    messages = [HumanMessage(content=query, id="request")]
+    result = LegalHandoffMiddleware().before_agent({"messages": messages}, None)
+    assert "messages" not in result
+    assert messages[0].content == query
+    filtered = filter_legal_messages(messages)
     assert "jump_to" not in result
     assert len(result["legal_handoff_items"]) == excluded
-    assert "How do I trace?" in result["messages"][0].content
-    assert "DPA" not in result["messages"][0].content
-    assert "SCCs" not in result["messages"][0].content
-    assert "HIPAA" not in result["messages"][0].content
+    assert "How do I trace?" in filtered[0].content
+    assert "DPA" not in filtered[0].content
+    assert "SCCs" not in filtered[0].content
+    assert "HIPAA" not in filtered[0].content
 
 
 def test_ambiguous_terms_do_not_borrow_context_from_other_items():
@@ -262,46 +277,163 @@ def test_ambiguous_terms_do_not_borrow_context_from_other_items():
     )
 
 
-@pytest.mark.asyncio
-async def test_async_legal_only_never_invokes_model():
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_legal_only_never_invokes_model(asynchronous):
+    import asyncio
+
     from langchain.agents import create_agent
+    from langchain_core.callbacks import BaseCallbackHandler
     from langchain_core.language_models.fake_chat_models import (
         FakeMessagesListChatModel,
     )
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    seen = []
+
+    class ModelObserver(BaseCallbackHandler):
+        raise_error = True
+
+        def on_chat_model_start(self, serialized, messages, **kwargs):
+            human_text = "\n".join(
+                str(m.content) for m in messages[0] if isinstance(m, HumanMessage)
+            )
+            assert "DPA" not in human_text
+            assert "health data" not in human_text
+            assert "[Legal question referred to support.]" in human_text
+            seen.append(human_text)
 
     graph = create_agent(
-        FakeMessagesListChatModel(responses=[]), middleware=[LegalHandoffMiddleware()]
+        FakeMessagesListChatModel(responses=[AIMessage(content="Use LangSmith.")]),
+        middleware=[LegalHandoffMiddleware()],
+        checkpointer=InMemorySaver(),
     )
-    result = await graph.ainvoke(
-        {
-            "messages": [
-                HumanMessage(content="Does your standard DPA cover health data?")
-            ]
-        }
+    query = "Does your standard DPA cover health data?"
+    config = {
+        "configurable": {"thread_id": "legal-only"},
+        "callbacks": [ModelObserver()],
+    }
+    state = {"messages": [HumanMessage(content=query)]}
+    result = (
+        asyncio.run(graph.ainvoke(state, config))
+        if asynchronous
+        else graph.invoke(state, config)
     )
+    assert result["messages"][0].content == query
+    assert graph.get_state(config).values["messages"][0].content == query
     assert result["legal_handoff"]
     assert "DPA" in result["messages"][-1].content
     assert SUPPORT_TICKET_ARTICLE_URL in result["messages"][-1].content
 
+    assert seen == []
+    follow_up = {"messages": [HumanMessage(content="How do I trace?")]}
+    result = (
+        asyncio.run(graph.ainvoke(follow_up, config))
+        if asynchronous
+        else graph.invoke(follow_up, config)
+    )
+    assert len(seen) == 1
+    assert graph.get_state(config).values["messages"][0].content == query
+    assert result["messages"][-1].content == "Use LangSmith."
+    assert result["legal_handoff_items"] == []
+
 
 def test_mixed_text_blocks_keep_non_text_content():
     image = {"type": "image_url", "image_url": {"url": "https://example.com/trace.png"}}
-    result = LegalHandoffMiddleware().before_agent(
-        {
-            "messages": [
-                HumanMessage(
-                    content=[
-                        {"type": "text", "text": "1. How do I debug this trace?"},
-                        {"type": "text", "text": "2. Does the DPA cover health data?"},
-                        image,
-                    ]
-                )
-            ]
-        },
-        None,
-    )
-    assert "jump_to" not in result
-    assert result["messages"][0].content == [
+    content = [
+        {"type": "text", "text": "1. How do I debug this trace?"},
+        {"type": "text", "text": "2. Does the DPA cover health data?"},
+        image,
+    ]
+    messages = [HumanMessage(content=content)]
+    filtered = filter_legal_messages(messages)
+    assert messages[0].content == content
+    assert filtered[0].content == [
         {"type": "text", "text": "1. How do I debug this trace?"},
         image,
     ]
+
+
+@pytest.mark.asyncio
+async def test_classifier_excludes_current_and_historical_legal_items():
+    messages = [
+        HumanMessage(content="Does the DPA cover health data?"),
+        AIMessage(content="Please open a ticket."),
+        HumanMessage(content="How do I trace? Can you sign our SCCs?"),
+        AIMessage(content="Use LangSmith."),
+        HumanMessage(content="How do I stream? What are your liability caps?"),
+    ]
+    originals = [m.content for m in messages]
+    seen = []
+
+    class Classifier:
+        def with_structured_output(self, schema):
+            return self
+
+        async def ainvoke(self, prompt, config=None):
+            seen.append(prompt[-1].content)
+            return {"decision": "ALLOWED", "explanation": "Product help"}
+
+    middleware = GuardrailsMiddleware.__new__(GuardrailsMiddleware)
+    middleware.classifier_llms = [("fake", Classifier())]
+    result = await middleware._classify_query(messages)
+    assert result["decision"] == "ALLOWED"
+    assert len(seen) == 1
+    text = str(seen[0])
+    assert "How do I trace?" in text
+    assert "How do I stream?" in text
+    assert all(
+        term not in text for term in ["DPA", "health data", "SCCs", "liability caps"]
+    )
+    assert [m.content for m in messages] == originals
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("pin_first", [False, True])
+def test_summary_excludes_legal_items_including_pinned_first_message(
+    asynchronous, pin_first, monkeypatch
+):
+    import asyncio
+
+    from langchain_core.language_models.fake_chat_models import (
+        FakeMessagesListChatModel,
+    )
+    from langchain_core.runnables import RunnableLambda
+
+    from src.middleware.summarization_middleware import CustomSummarizationMiddleware
+
+    messages = [
+        HumanMessage(content="How do I trace? Does the DPA cover health data?"),
+        AIMessage(content="Use LangSmith."),
+        HumanMessage(content="Can you sign our SCCs?"),
+        HumanMessage(content="How do I stream? What are your liability caps?"),
+    ]
+    originals = [m.content for m in messages]
+    seen = []
+
+    def summarize(prompt):
+        seen.append(prompt)
+        return AIMessage(content="Product summary")
+
+    middleware = CustomSummarizationMiddleware(
+        model=FakeMessagesListChatModel(responses=[]),
+        summary_model=RunnableLambda(summarize),
+        summary_prompt="Summarize: {messages}",
+        trim_tokens_to_summarize=None,
+    )
+    if pin_first:
+        monkeypatch.setattr(
+            middleware, "_trim_messages_for_summary", lambda items: items[1:]
+        )
+    result = (
+        asyncio.run(middleware._acreate_summary(messages))
+        if asynchronous
+        else middleware._create_summary(messages)
+    )
+    assert result == "Product summary"
+    assert len(seen) == 1
+    assert "How do I trace?" in seen[0]
+    assert "How do I stream?" in seen[0]
+    assert all(
+        term not in seen[0] for term in ["DPA", "health data", "SCCs", "liability caps"]
+    )
+    assert [m.content for m in messages] == originals
