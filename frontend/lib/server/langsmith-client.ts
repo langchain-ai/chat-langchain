@@ -34,6 +34,7 @@ const RUN_SELECTS = [
 const USAGE_SELECTS = [
   "ID",
   "PARENT_RUN_IDS",
+  "END_TIME",
   "PROMPT_TOKENS",
   "COMPLETION_TOKENS",
   "TOTAL_TOKENS",
@@ -99,21 +100,33 @@ function stringField(run: Record<string, unknown>, field: string): string {
   return value
 }
 
+function emptyUsage(): Record<string, number> {
+  return Object.fromEntries(USAGE_FIELDS.map((field) => [field, 0]))
+}
+
+function hasEnded(run: Record<string, unknown>): boolean {
+  return typeof run.end_time === "string" && run.end_time.length > 0
+}
+
 /**
  * Sums token and cost usage over the LLM calls under `run`. v2 runs no longer
  * roll child usage up into their parent, so a root run reports none itself.
+ *
+ * Returns zero usage while any of those LLM calls is still in progress, so
+ * callers that poll until `total_tokens > 0` never keep a partial sum.
  */
 function sumUsage(
   runId: string,
   llmRuns: Array<Record<string, unknown>>
 ): Record<string, number> {
-  const usage = Object.fromEntries(USAGE_FIELDS.map((field) => [field, 0]))
+  const usage = emptyUsage()
   for (const llmRun of llmRuns) {
     const parents = llmRun.parent_run_ids
     const inSubtree =
       llmRun.id === runId ||
       (Array.isArray(parents) && parents.includes(runId))
     if (!inSubtree) continue
+    if (!hasEnded(llmRun)) return emptyUsage()
     for (const field of USAGE_FIELDS) {
       const value = Number(llmRun[field] ?? 0)
       if (Number.isFinite(value)) usage[field] += value
@@ -135,6 +148,8 @@ export function createLangSmithCapabilityClient(
     },
 
     async readRunUsage(run) {
+      // Child runs are not all ingested until the run itself has ended.
+      if (!hasEnded(run)) return emptyUsage()
       const runId = stringField(run, "id")
       const traceId = stringField(run, "trace_id")
       const startTime =

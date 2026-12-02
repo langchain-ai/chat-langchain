@@ -109,8 +109,8 @@ test("sums usage over the LLM calls under the run", async () => {
           call = { traceId, params }
           return {
             items: [
-              { id: "llm-1", parent_run_ids: [ROOT_ID], prompt_tokens: 10, completion_tokens: 5, total_tokens: 15, prompt_cost: 0.01, completion_cost: 0.02, total_cost: 0.03 },
-              { id: "llm-2", parent_run_ids: [ROOT_ID, CHILD_ID], prompt_tokens: 1, completion_tokens: 2, total_tokens: 3, total_cost: 0.5 },
+              { id: "llm-1", parent_run_ids: [ROOT_ID], end_time: "2026-12-01T00:00:05Z", prompt_tokens: 10, completion_tokens: 5, total_tokens: 15, prompt_cost: 0.01, completion_cost: 0.02, total_cost: 0.03 },
+              { id: "llm-2", parent_run_ids: [ROOT_ID, CHILD_ID], end_time: "2026-12-01T00:00:06Z", prompt_tokens: 1, completion_tokens: 2, total_tokens: 3, total_cost: 0.5 },
               { id: "llm-other", parent_run_ids: ["someone-else"], total_tokens: 1_000 },
             ],
           }
@@ -124,6 +124,7 @@ test("sums usage over the LLM calls under the run", async () => {
     id: ROOT_ID,
     trace_id: ROOT_ID,
     start_time: "2026-12-01T00:00:00Z",
+    end_time: "2026-12-01T00:00:10Z",
   })
 
   assert.deepEqual(usage, {
@@ -139,6 +140,66 @@ test("sums usage over the LLM calls under the run", async () => {
   assert.equal(call?.params.filter, 'eq(run_type, "llm")')
   assert.equal(call?.params.min_start_time, "2026-12-01T00:00:00Z")
   assert.equal(typeof call?.params.max_start_time, "string")
+})
+
+const ZERO_USAGE = {
+  prompt_tokens: 0,
+  completion_tokens: 0,
+  total_tokens: 0,
+  prompt_cost: 0,
+  completion_cost: 0,
+  total_cost: 0,
+}
+
+test("reports no usage until the run has ended", async () => {
+  let listed = false
+  const client = createLangSmithCapabilityClient(
+    fakeSdk({
+      traces: {
+        async listRuns() {
+          listed = true
+          return { items: [] }
+        },
+      },
+    }),
+    async () => PROJECT_ID
+  )
+
+  const usage = await client.readRunUsage({
+    id: ROOT_ID,
+    trace_id: ROOT_ID,
+    start_time: "2026-12-01T00:00:00Z",
+  })
+
+  assert.deepEqual(usage, ZERO_USAGE)
+  assert.equal(listed, false)
+})
+
+test("reports no usage while an LLM call under the run is in progress", async () => {
+  const client = createLangSmithCapabilityClient(
+    fakeSdk({
+      traces: {
+        async listRuns() {
+          return {
+            items: [
+              { id: "llm-1", parent_run_ids: [ROOT_ID], end_time: "2026-12-01T00:00:05Z", total_tokens: 15 },
+              { id: "llm-2", parent_run_ids: [ROOT_ID], total_tokens: 3 },
+            ],
+          }
+        },
+      },
+    }),
+    async () => PROJECT_ID
+  )
+
+  const usage = await client.readRunUsage({
+    id: ROOT_ID,
+    trace_id: ROOT_ID,
+    start_time: "2026-12-01T00:00:00Z",
+    end_time: "2026-12-01T00:00:10Z",
+  })
+
+  assert.deepEqual(usage, ZERO_USAGE)
 })
 
 test("shares the trace and returns its share URL", async () => {
