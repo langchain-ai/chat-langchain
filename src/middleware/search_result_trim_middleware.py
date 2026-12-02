@@ -8,6 +8,12 @@ from langchain_core.messages import ToolMessage
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 
+from src.middleware.import_consistency_middleware import (
+    DOCUMENTED_IMPORTS_KEY,
+    _imports,
+    _texts,
+)
+
 SNIPPET_CHARS = 300
 SEARCH_TOOL_SUFFIX = "search_docs_by_lang_chain"
 
@@ -58,7 +64,24 @@ class SearchResultTrimMiddleware(AgentMiddleware):
                 else block
                 for block in content
             ]
-        return result.model_copy(update={"content": content})
+        updates: dict[str, object] = {"content": content}
+        if content != result.content:
+            documented: dict[str, list[str]] = {}
+            for text in _texts(result.content):
+                for _, node in _imports(text):
+                    assert node.module is not None
+                    for alias in node.names:
+                        modules = documented.setdefault(alias.name, [])
+                        if node.module not in modules:
+                            modules.append(node.module)
+            if documented:
+                updates["additional_kwargs"] = {
+                    **result.additional_kwargs,
+                    DOCUMENTED_IMPORTS_KEY: result.additional_kwargs.get(
+                        DOCUMENTED_IMPORTS_KEY, documented
+                    ),
+                }
+        return result.model_copy(update=updates)
 
     def wrap_tool_call(
         self,

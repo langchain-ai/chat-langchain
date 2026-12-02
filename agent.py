@@ -12,6 +12,7 @@ from src.agent.config import (
     tool_retry_middleware,
 )
 from src.middleware.guardrails_middleware import GuardrailsMiddleware
+from src.middleware.import_consistency_middleware import ImportConsistencyMiddleware
 from src.middleware.ingress_guards_middleware import IngressGuardsMiddleware
 from src.middleware.legal_handoff_middleware import LegalHandoffMiddleware
 from src.middleware.link_validation_middleware import LinkValidationMiddleware
@@ -50,6 +51,7 @@ docs_agent_middleware = [
         block_off_topic=True,
     ),
     LinkValidationMiddleware(),
+    ImportConsistencyMiddleware(),
     CustomSummarizationMiddleware(
         model=DEFAULT_MODEL.id,
         summary_model=summarization_model,
