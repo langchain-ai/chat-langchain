@@ -81,6 +81,65 @@ LEGAL_HANDOFF_MESSAGE = (
 )
 
 
+# Questions about LangChain using customer data for training (Standard Terms
+# update announced for Dec 1, moved to Dec 15, 2026). The docs only describe
+# Enterprise terms, so models answered "LangChain doesn't train on your data"
+# or invented settings paths. Answer these from the public FAQ, deterministically.
+# Update TRAINING_OPTOUT_MESSAGE when the opt-out setting ships in LangSmith.
+TRAINING_FAQ_URL = (
+    "https://support.langchain.com/articles/"
+    "1355426865-faqs-tos-privacy-policy-dpa-update-effective-december-1-2026"
+)
+_TRAIN = r"(?:train(?:s|ed|ing)?(?!\s+(?:mode|loop|set|split|step|epochs?|job|run|pipeline|script|an?|my|our|your)\b)|model[- ]training|improv\w*\s+(?:the\s+|your\s+|its\s+|our\s+)?products?)"
+_OPT = r"(?:opt(?:ing|ed|s)?(?:\s+\w+){0,3}?[\s-]*out|disabl\w*|turn(?:ing)?\s+off|exclud\w*|consent)"
+_OWN = r"(?:my|our|customer|organi[sz]ation'?s?|company'?s?|team'?s?)\s+(?:data|traces)"
+_TRAINING_OPTOUT_RE = re.compile(
+    rf"\b{_OPT}\b[^\n]{{0,80}}?\b{_TRAIN}\b|\b{_TRAIN}\b[^\n]{{0,80}}?\b{_OPT}\b"
+    r"|\btrain(?:s|ing)?\s+on\s+(?:my|our|your|customer)\s+(?:data|traces)\b"
+    rf"|\b{_OWN}\b[^\n]{{0,60}}?\b(?:used|sent|use)\b[^\n]{{0,40}}?\b{_TRAIN}\b"
+    r"|\bsection\s+4\.2\b|faqs-tos-privacy-policy-dpa-update"
+    r"|\bopt(?:ing)?[\s-]*out\b[^\n]{0,80}?\b(?:terms|tos|privacy\s+policy|december\s+(?:1|15))\b"
+    r"|\b(?:terms|tos)\b[^\n]{0,80}?\bopt(?:ing)?[\s-]*out\b",
+    re.IGNORECASE,
+)
+_TRAINING_SUBJECT_RE = re.compile(
+    r"\b(?:data|traces?|langsmith|langchain|terms|privacy|section\s+4\.2|organi[sz]ation)\b|faqs-tos", re.IGNORECASE
+)
+
+
+TRAINING_OPTOUT_MESSAGE = (
+    "**On LangSmith's self-serve plans (Standard Terms of Service), LangChain may use "
+    "your data to train its models and improve the product, and you can opt out at any "
+    "time.** Here's what the "
+    f"[FAQ on the terms update]({TRAINING_FAQ_URL}) says:\n\n"
+    "- **When:** the change takes effect on **December 15, 2026** (it was first "
+    "announced for December 1). No data sent before December 15 is used, and none is "
+    "used if you've opted out.\n"
+    "- **How to opt out:** the opt-out setting isn't in LangSmith settings yet. Until it "
+    "is, open a support ticket saying you'd like to opt out, and support will record it "
+    "for your organization. Once the setting is available, you can change your choice "
+    "there.\n"
+    "- **Features:** opting out doesn't turn off any features.\n"
+    "- **Enterprise:** if your organization has an enterprise agreement, your terms "
+    "haven't changed.\n\n"
+    "Check the FAQ for the latest details. To open the ticket: if you're on the support "
+    "portal, click **Contact support** below this reply; otherwise follow "
+    f"[How to Submit a Support Ticket]({SUPPORT_TICKET_ARTICLE_URL})."
+)
+
+
+def _training_match(text: str) -> re.Match[str] | None:
+    """Return a match when the text asks about LangChain training on customer data."""
+    match = _TRAINING_OPTOUT_RE.search(text)
+    if match and _TRAINING_SUBJECT_RE.search(text):
+        return match
+    return None
+
+
+def is_training_optout_question(text: str) -> bool:
+    """Return whether the text asks about opting out of training on customer data."""
+    return _training_match(text) is not None
+
 class LegalHandoffState(AgentState):
     """Track legal exclusions and handoff delivery for the current turn."""
 
@@ -160,13 +219,17 @@ def filter_legal_messages(messages: list) -> list:
     for index, message in enumerate(messages):
         if not isinstance(message, HumanMessage):
             continue
-        items = _question_items(_message_text(message.content))
-        if not any(_legal_match(item) for item in items):
-            continue
-        safe_text = (
-            "\n".join(item for item in items if not _legal_match(item))
-            or "[Legal question referred to support.]"
-        )
+        text = _message_text(message.content)
+        if _training_match(text):
+            safe_text = "[Training opt-out question answered from the FAQ.]"
+        else:
+            items = _question_items(text)
+            if not any(_legal_match(item) for item in items):
+                continue
+            safe_text = (
+                "\n".join(item for item in items if not _legal_match(item))
+                or "[Legal question referred to support.]"
+            )
         content: str | list = safe_text
         if isinstance(message.content, list):
             content = [{"type": "text", "text": safe_text}] + [
@@ -203,6 +266,16 @@ class LegalHandoffMiddleware(AgentMiddleware[LegalHandoffState]):
             "legal_handoff_items": [],
             "legal_handoff_appended": False,
         }
+        training = _training_match(text)
+        if training:
+            logger.info("Training opt-out answer triggered by: %s", training.group(0))
+            self._track_handoff_metadata("training_optout")
+            return {
+                **reset,
+                "messages": [AIMessage(content=TRAINING_OPTOUT_MESSAGE)],
+                "legal_handoff": True,
+                "jump_to": "end",
+            }
         if not excluded:
             return reset if "legal_handoff" in state else None
 
@@ -312,6 +385,9 @@ class LegalHandoffMiddleware(AgentMiddleware[LegalHandoffState]):
 
 __all__ = [
     "LEGAL_HANDOFF_MESSAGE",
+    "TRAINING_FAQ_URL",
+    "TRAINING_OPTOUT_MESSAGE",
+    "is_training_optout_question",
     "SUPPORT_TICKET_ARTICLE_URL",
     "LegalHandoffMiddleware",
     "filter_legal_messages",
