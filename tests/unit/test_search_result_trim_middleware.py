@@ -4,9 +4,10 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
 
+from src.middleware.import_consistency_middleware import ImportConsistencyMiddleware
 from src.middleware.search_result_trim_middleware import SearchResultTrimMiddleware
 
 
@@ -165,3 +166,82 @@ def test_ignores_tools_that_only_contain_the_name(search_payload):
     message = ToolMessage(content=search_payload, tool_call_id="call-1")
     result = invoke_middleware(message, tool_name="search_docs_by_lang_chainx")
     assert result.content == message.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("text_blocks", [False, True])
+@pytest.mark.parametrize(
+    "wrong,right,symbol",
+    [
+        ("deepagents.middleware", "langchain.agents.middleware", "TodoListMiddleware"),
+        ("langchain.config", "langgraph.config", "get_stream_writer"),
+        (
+            "langsmith.evaluation",
+            "agentevals.trajectory.llm",
+            "create_trajectory_llm_as_judge",
+        ),
+    ],
+)
+async def test_imports_beyond_snippet_are_available_to_final_answer_check(
+    asynchronous, text_blocks, wrong, right, symbol
+):
+    text = (
+        f"Title: Result\nContent: {'documentation ' * 1000}\n"
+        f"```python\nfrom {right} import {symbol}\n```"
+    )
+    content = [{"type": "text", "text": text}] if text_blocks else text
+    original = ToolMessage(
+        content=content, tool_call_id="docs", additional_kwargs={"kept": True}
+    )
+    middleware = SearchResultTrimMiddleware()
+    request = SimpleNamespace(tool_call={"name": "search_docs_by_lang_chain"})
+
+    async def handler(request):
+        return original
+
+    trimmed = (
+        await middleware.awrap_tool_call(request, handler)
+        if asynchronous
+        else middleware.wrap_tool_call(request, lambda request: original)
+    )
+    assert len(str(trimmed.content)) < 400
+    assert symbol not in str(trimmed.content)
+    assert trimmed.additional_kwargs["kept"] is True
+    assert original.content == content
+    answer = f"```python\nfrom {wrong} import {symbol}\n```"
+    result = await ImportConsistencyMiddleware().aafter_model(
+        {
+            "messages": [
+                HumanMessage(content="Help"),
+                trimmed,
+                AIMessage(content=answer),
+            ]
+        },
+        None,
+    )
+    assert result["messages"][0].content == answer.replace(wrong, right)
+
+
+@pytest.mark.asyncio
+async def test_trimmed_evidence_preserves_ambiguity_across_blocks():
+    content = [
+        {"type": "text", "text": "Title: First\nContent: \nfrom one import Thing\n"},
+        {
+            "type": "text",
+            "text": f"Title: Second\nContent: {'x' * 1000}\nfrom two import Thing",
+        },
+    ]
+    trimmed = invoke_middleware(ToolMessage(content=content, tool_call_id="docs"))
+    answer = "```python\nfrom wrong import Thing\n```"
+    result = await ImportConsistencyMiddleware().aafter_model(
+        {
+            "messages": [
+                HumanMessage(content="Help"),
+                trimmed,
+                AIMessage(content=answer),
+            ]
+        },
+        None,
+    )
+    assert result is None

@@ -13,6 +13,8 @@ from langgraph.runtime import Runtime
 
 from src.middleware.link_validation_middleware import _segments
 
+DOCUMENTED_IMPORTS_KEY = "documented_imports"
+
 _IMPORT = re.compile(
     r"^(?P<indent>[ \t]*)from[ \t]+(?P<module>[\w.]+)[ \t]+import[ \t]+"
     r"(?:\([^)]*\)|[^\r\n]*)",
@@ -143,6 +145,11 @@ class ImportConsistencyMiddleware(AgentMiddleware):
             if isinstance(previous, HumanMessage):
                 break
             if isinstance(previous, ToolMessage):
+                evidence = previous.additional_kwargs.get(DOCUMENTED_IMPORTS_KEY)
+                if evidence is not None:
+                    for name, modules in evidence.items():
+                        documented[name].update(modules)
+                    continue
                 for text in _texts(previous.content):
                     for _, node in _imports(text):
                         assert node.module is not None
