@@ -395,3 +395,122 @@ def test_fireworks_succeeds_after_gemini_tool_call_fallback(monkeypatch, asynchr
     assert len(payloads) == 1
     assert "function_call" not in payloads[0]["messages"][1]
     assert payloads[0]["messages"][1]["tool_calls"][0]["id"] == "call_a"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("experiment", [False, True])
+@pytest.mark.parametrize("timeout", [False, True])
+def test_primary_timeout_is_scoped_to_agent_run(
+    monkeypatch, asynchronous, experiment, timeout
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from langchain.agents.middleware import AgentMiddleware
+
+    from src.middleware.model_experiment_middleware import (
+        ModelChain,
+        ModelExperiment,
+        ModelExperimentFallbackMiddleware,
+    )
+    from src.middleware.retry_middleware import ModelAttemptTimeoutError
+
+    primary, first, second = [
+        FakeMessagesListChatModel(responses=[AIMessage(content=name)])
+        for name in ("primary", "first", "second")
+    ]
+    tags = []
+    monkeypatch.setattr(
+        "src.middleware.model_experiment_middleware._tag_root_run",
+        lambda metadata: tags.append(metadata),
+    )
+    fallback = (
+        ModelExperimentFallbackMiddleware(
+            ModelExperiment(
+                name="timeout-test",
+                control=ModelChain(primary, (first, second)),
+                treatment=ModelChain(primary, (first, second)),
+                treatment_percent=100,
+            )
+        )
+        if experiment
+        else RepairingModelFallbackMiddleware(first, second, primary_model=primary)
+    )
+    calls = {key: [] for key in ("stall", "healthy", "fresh")}
+    barrier = Barrier(2)
+
+    class Responses(AgentMiddleware):
+        def wrap_model_call(self, request, handler):
+            turn = next(
+                m.content
+                for m in reversed(request.messages)
+                if isinstance(m, HumanMessage)
+            )
+            targets = calls[turn]
+            targets.append(request.model)
+            if len(targets) == 1 and turn != "fresh" and not asynchronous:
+                barrier.wait(timeout=10)
+            if turn == "stall" and request.model is primary and targets == [primary]:
+                error = ModelAttemptTimeoutError if timeout else RuntimeError
+                raise error("primary failed")
+            if request.model is first:
+                raise ModelAttemptTimeoutError("first fallback failed")
+            if isinstance(request.messages[-1], ToolMessage):
+                message = AIMessage(content="answer")
+            else:
+                message = _ai_with_tool_calls("search-call")
+            return ModelResponse(result=[message])
+
+        async def awrap_model_call(self, request, handler):
+            await asyncio.sleep(0)
+            return self.wrap_model_call(request, handler)
+
+    def search() -> str:
+        """Return a search result."""
+        return "result"
+
+    graph = create_agent(
+        model=primary,
+        tools=[search],
+        middleware=[fallback, Responses()],
+        checkpointer=InMemorySaver(),
+    )
+
+    def invoke(turn, thread):
+        return graph.invoke(
+            {"messages": [HumanMessage(content=turn)]},
+            {"configurable": {"thread_id": thread}},
+        )
+
+    async def run():
+        async def ainvoke(turn, thread):
+            return await graph.ainvoke(
+                {"messages": [HumanMessage(content=turn)]},
+                {"configurable": {"thread_id": thread}},
+            )
+
+        results = await asyncio.gather(
+            ainvoke("stall", "same-thread"), ainvoke("healthy", "other-thread")
+        )
+        results.append(await ainvoke("fresh", "same-thread"))
+        return results
+
+    if asynchronous:
+        results = asyncio.run(run())
+    else:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            stalled = pool.submit(invoke, "stall", "same-thread")
+            healthy = pool.submit(invoke, "healthy", "other-thread")
+            results = [stalled.result(), healthy.result()]
+        results.append(invoke("fresh", "same-thread"))
+
+    assert all(result["messages"][-1].content == "answer" for result in results)
+    assert calls["stall"] == (
+        [primary, first, second, first, second]
+        if timeout
+        else [primary, first, second, primary]
+    )
+    assert calls["healthy"] == [primary, primary]
+    assert calls["fresh"] == [primary, primary]
+    if experiment:
+        assert tags == [{"model_fallback": True}] * (2 if timeout else 1)
