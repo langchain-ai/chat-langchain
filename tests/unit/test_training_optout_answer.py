@@ -30,6 +30,10 @@ REAL = [
     "I want to opt-out of model training",
     "I'd like to opt out of the model training.",
     "how do I opt out of training",
+    # Real prod asks the Dec 2 detector missed (noun-first / "from training").
+    "Contact support to open a ticket for disable production tracing and confirm training opt-out",
+    "Opt out from training",
+    "training opt out",
 ]
 
 NOT_OPTOUT = [
