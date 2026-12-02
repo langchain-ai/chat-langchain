@@ -44,9 +44,10 @@ function fakeClient(overrides: Partial<LangSmithCapabilityClient> = {}) {
         inputs: { private: true },
         outputs: { private: true },
         extra: { metadata: { thread_id: THREAD_ID } },
-        prompt_tokens: 10,
-        total_tokens: 20,
       }
+    },
+    async readRunUsage() {
+      return { prompt_tokens: 10, total_tokens: 20 }
     },
     async shareRun() {
       return "https://smith.langchain.com/public/example"
