@@ -1,6 +1,6 @@
 "use client"
 
-import { useId, useRef } from "react"
+import { type ReactNode, useId, useRef } from "react"
 import {
   ChatComposer,
   ChatComposerAction,
@@ -21,6 +21,8 @@ import { XIcon } from "@phosphor-icons/react/dist/ssr/X"
 import type { ImageAttachment } from "@/lib/types"
 
 export interface MessageComposerProps {
+  /** Small note shown at the right of the key-hint row (kept on touch screens). */
+  footerNote?: ReactNode
   input: string
   onInputChange: (value: string) => void
   onSend: () => void
@@ -56,6 +58,7 @@ const acceptedFiles =
 
 /** Translate app-owned draft, upload, speech, and queue state into Macaw slots. */
 export function MessageComposer({
+  footerNote,
   input,
   onInputChange,
   onSend,
@@ -273,7 +276,7 @@ export function MessageComposer({
       {/* Key hints only apply to hardware keyboards; the voice status still shows on touch screens. */}
       <div
         id={helpId}
-        className={`flex flex-wrap items-center justify-between gap-2 px-1${isVoiceListening ? "" : " max-sm:hidden"}`}
+        className={`flex flex-wrap items-center justify-between gap-2 px-1${isVoiceListening || footerNote ? "" : " max-sm:hidden"}`}
       >
         <Text variant="xs" color="tertiary" className="max-sm:hidden">
           <Kbd>Enter</Kbd> {isLoading ? "to queue" : "to send"},{" "}
@@ -282,6 +285,11 @@ export function MessageComposer({
         {isVoiceListening && (
           <Text variant="xs" color="secondary" role="status">
             Listening…
+          </Text>
+        )}
+        {footerNote && (
+          <Text variant="xs" color="tertiary" className="ml-auto">
+            {footerNote}
           </Text>
         )}
       </div>

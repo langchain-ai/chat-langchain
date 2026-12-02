@@ -33,19 +33,23 @@ export function WelcomeScreen(props: MessageComposerProps) {
             </Text>
           </div>
         </div>
-        <MessageComposer {...props} />
-        <Text variant="xs" color="tertiary" className="text-center">
-          By continuing, you agree to our{" "}
-          <Link
-            href="https://www.langchain.com/privacy-policy"
-            target="_blank"
-            rel="noopener noreferrer"
-            variant="xs"
-          >
-            Privacy Policy
-          </Link>
-          .
-        </Text>
+        <MessageComposer
+          {...props}
+          footerNote={
+            <>
+              By continuing, you agree to our{" "}
+              <Link
+                href="https://www.langchain.com/privacy-policy"
+                target="_blank"
+                rel="noopener noreferrer"
+                variant="xs"
+              >
+                Privacy Policy
+              </Link>
+              .
+            </>
+          }
+        />
         <div
           role="group"
           className="flex flex-wrap justify-center gap-2"
