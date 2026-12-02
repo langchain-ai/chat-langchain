@@ -25,6 +25,11 @@ REAL = [
     "how can I opt out https://support.langchain.com/articles/1355426865-faqs-tos-privacy-policy-dpa-update-effective-december-1-2026",
     "I received an email that says \"Starting December 1, 2026, you can opt out of having your data used to improve our products at any time in your Settings\".",
     "opt out data training",
+    # Real prod asks the Dec 1 detector missed (no product/data word).
+    "I want to opt out of model training",
+    "I want to opt-out of model training",
+    "I'd like to opt out of the model training.",
+    "how do I opt out of training",
 ]
 
 NOT_OPTOUT = [
@@ -38,6 +43,8 @@ NOT_OPTOUT = [
     "I want to export our traces so they can be used to train our model",
     "disable training mode dropout in my langchain pipeline data",
     "Can I use LangSmith datasets to train my own model?",
+    "How do I stop model training early when validation loss plateaus?",
+    "model training tutorial with langchain embeddings",
 ]
 
 

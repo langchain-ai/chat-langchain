@@ -103,7 +103,11 @@ _TRAINING_OPTOUT_RE = re.compile(
     re.IGNORECASE,
 )
 _TRAINING_SUBJECT_RE = re.compile(
-    r"\b(?:data|traces?|langsmith|langchain|terms|privacy|section\s+4\.2|organi[sz]ation)\b|faqs-tos", re.IGNORECASE
+    r"\b(?:data|traces?|langsmith|langchain|terms|privacy|section\s+4\.2|organi[sz]ation)\b|faqs-tos"
+    # Bare asks like "I want to opt out of model training" name no product, but
+    # on this bot "opt out of (the) model training" can only mean LangChain's.
+    r"|\bmodel[- ]training\b|\bopt(?:ing)?[\s-]*out\s+of\s+(?:the\s+)?training\b",
+    re.IGNORECASE,
 )
 
 
