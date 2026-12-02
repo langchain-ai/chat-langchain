@@ -106,7 +106,9 @@ _TRAINING_SUBJECT_RE = re.compile(
     r"\b(?:data|traces?|langsmith|langchain|terms|privacy|section\s+4\.2|organi[sz]ation)\b|faqs-tos"
     # Bare asks like "I want to opt out of model training" name no product, but
     # on this bot "opt out of (the) model training" can only mean LangChain's.
-    r"|\bmodel[- ]training\b|\bopt(?:ing)?[\s-]*out\s+of\s+(?:the\s+)?training\b",
+    r"|\bmodel[- ]training\b|\bopt(?:ing)?[\s-]*out\s+(?:of|from)\s+(?:the\s+)?training\b"
+    # Noun-first phrasing: "confirm training opt-out", "training opt out".
+    r"|\btraining[\s-]+opt(?:ing)?[\s-]*outs?\b",
     re.IGNORECASE,
 )
 
