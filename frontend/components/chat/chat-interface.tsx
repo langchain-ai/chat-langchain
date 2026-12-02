@@ -1,5 +1,6 @@
 "use client"
 
+import { Text } from "@langchain/macaw-components/Text"
 import { useState, useEffect, useCallback, useRef, useMemo } from "react"
 import type { ChatComposerInputHandle } from "@langchain/macaw-components/ChatComposer"
 import type { ClientProfile } from "@/lib/hooks"
@@ -62,6 +63,11 @@ interface ActiveRun {
   /** Set only for a thread's first message: its text, for onThreadStarted. */
   firstUserMessage?: string
 }
+
+
+/** Standing notice under every conversation (Shamik approved the mock, Dec 1). */
+export const AI_DISCLAIMER =
+  "AI answers can be wrong. Check the linked docs, and contact support for billing, account or legal questions."
 
 export function ChatInterface({
   showToolCalls = false,
@@ -983,6 +989,14 @@ export function ChatInterface({
             onSendQueuedMessageNow={sendQueuedMessageNow}
           />
         )}
+        <Text
+          as="p"
+          variant="xs"
+          color="tertiary"
+          className="shrink-0 px-4 pb-3 pt-1 text-center"
+        >
+          {AI_DISCLAIMER}
+        </Text>
       </main>
     </>
   )
