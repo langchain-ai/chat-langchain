@@ -8,8 +8,11 @@ const THREAD_ACCESS_TIMEOUT_MS = 5_000
 type JsonRecord = Record<string, unknown>
 
 export interface LangSmithCapabilityClient {
+  /** Returns the run with at least id, trace_id, thread scoping and timing fields. */
   readRun(runId: string): Promise<unknown>
-  shareRun(runId: string): Promise<string>
+  /** Returns token and cost totals for the LLM calls under `run`. */
+  readRunUsage(run: JsonRecord): Promise<JsonRecord>
+  shareRun(runId: string, run: JsonRecord): Promise<string>
   createFeedback(
     runId: string,
     key: string,
@@ -282,8 +285,10 @@ async function handleTraceCapability(
   }
   const runId = requiredString(body.run_id, "run", 128)
   const run = await scopedRun(client, runId, threadId)
-  if (action === "read") return shapeRun(run)
-  return { url: await client.shareRun(runId) }
+  if (action === "read") {
+    return shapeRun({ ...run, ...(await client.readRunUsage(run)) })
+  }
+  return { url: await client.shareRun(runId, run) }
 }
 
 async function handleFeedbackCapability(

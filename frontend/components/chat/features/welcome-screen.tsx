@@ -1,6 +1,7 @@
 "use client"
 
 import { Button } from "@langchain/macaw-components/Button"
+import { Link } from "@langchain/macaw-components/Link"
 import { Logo } from "@langchain/macaw-components/Logo"
 import { Text } from "@langchain/macaw-components/Text"
 import { MessageComposer, type MessageComposerProps } from "../message-composer"
@@ -33,6 +34,18 @@ export function WelcomeScreen(props: MessageComposerProps) {
           </div>
         </div>
         <MessageComposer {...props} />
+        <Text variant="xs" color="tertiary" className="text-center">
+          By continuing, you agree to our{" "}
+          <Link
+            href="https://www.langchain.com/privacy-policy"
+            target="_blank"
+            rel="noopener noreferrer"
+            variant="xs"
+          >
+            Privacy Policy
+          </Link>
+          .
+        </Text>
         <div
           role="group"
           className="flex flex-wrap justify-center gap-2"
