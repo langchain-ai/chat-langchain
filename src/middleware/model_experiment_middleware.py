@@ -56,7 +56,6 @@ from typing import Annotated, Any
 import langsmith as ls
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import (
-    AgentState,
     ModelRequest,
     PrivateStateAttr,
 )
@@ -64,7 +63,10 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, SystemMessage
 from typing_extensions import NotRequired
 
-from src.middleware.model_fallback_middleware import RepairingModelFallbackMiddleware
+from src.middleware.model_fallback_middleware import (
+    ModelFallbackState,
+    RepairingModelFallbackMiddleware,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -167,7 +169,7 @@ class ModelExperiment:
         return self.control
 
 
-class ModelExperimentState(AgentState):
+class ModelExperimentState(ModelFallbackState):
     """Agent state with the pinned arm. Hidden from run input and output."""
 
     model_arm: NotRequired[Annotated[str, PrivateStateAttr]]
