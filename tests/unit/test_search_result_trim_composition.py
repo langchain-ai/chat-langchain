@@ -175,10 +175,9 @@ def test_guardrails_omit_harness_tools_from_model_binding(concurrent):
     )
     assert result.content == "Documentation"
     assert result.name == names[0]
-    assert set(names) <= set(model.bound_tool_names)
+    assert {*names, "read_file"} <= set(model.bound_tool_names)
     assert not set(model.bound_tool_names) & {
         "ls",
-        "read_file",
         "write_file",
         "edit_file",
         "glob",
