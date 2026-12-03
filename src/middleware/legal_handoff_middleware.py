@@ -134,6 +134,21 @@ TRAINING_OPTOUT_MESSAGE = (
 )
 
 
+_PASTED_SUFFIX_RE = re.compile(
+    r"^[ \t]*---[ \t]*\r?\n[\w-]+:[^\n]*\n(?:[^\n]*\n)*?^---[ \t]*\r?$"
+    r"|^[ \t]*(?P<fence>```+|~~~+)[^\n]*\n[\s\S]*?^[ \t]*(?P=fence)[ \t]*\s*\Z",
+    re.MULTILINE,
+)
+
+
+def _split_request(text: str) -> tuple[str, str]:
+    """Split a request from a pasted document at the end of the message."""
+    pasted = _PASTED_SUFFIX_RE.search(text)
+    if pasted:
+        return text[: pasted.start()], text[pasted.start() :]
+    return text, ""
+
+
 def _training_match(text: str) -> re.Match[str] | None:
     """Return a match when the text asks about LangChain training on customer data."""
     match = _TRAINING_OPTOUT_RE.search(text)
@@ -144,7 +159,9 @@ def _training_match(text: str) -> re.Match[str] | None:
 
 def is_training_optout_question(text: str) -> bool:
     """Return whether the text asks about opting out of training on customer data."""
-    return _training_match(text) is not None
+    request, _ = _split_request(text)
+    return any(_training_match(item) for item in _question_items(request))
+
 
 class LegalHandoffState(AgentState):
     """Track legal exclusions and handoff delivery for the current turn."""
@@ -216,7 +233,8 @@ def _handoff_identification(items: list[str]) -> str:
 
 def is_legal_question(text: str) -> bool:
     """Return whether the text asks about legal or contract terms."""
-    return any(_legal_match(item) for item in _question_items(text))
+    request, _ = _split_request(text)
+    return any(_legal_match(item) for item in _question_items(request))
 
 
 def filter_legal_messages(messages: list) -> list:
@@ -225,17 +243,19 @@ def filter_legal_messages(messages: list) -> list:
     for index, message in enumerate(messages):
         if not isinstance(message, HumanMessage):
             continue
-        text = _message_text(message.content)
-        if _training_match(text):
-            safe_text = "[Training opt-out question answered from the FAQ.]"
-        else:
-            items = _question_items(text)
-            if not any(_legal_match(item) for item in items):
-                continue
-            safe_text = (
-                "\n".join(item for item in items if not _legal_match(item))
-                or "[Legal question referred to support.]"
-            )
+        request, pasted = _split_request(_message_text(message.content))
+        items = _question_items(request)
+        kept = []
+        for item in items:
+            if _training_match(item):
+                kept.append("[Training opt-out question answered from the FAQ.]")
+            elif not _legal_match(item):
+                kept.append(item)
+        if kept == items:
+            continue
+        safe_text = "\n".join(kept) or "[Legal question referred to support.]"
+        if pasted:
+            safe_text += "\n\n" + pasted
         content: str | list = safe_text
         if isinstance(message.content, list):
             content = [{"type": "text", "text": safe_text}] + [
@@ -265,14 +285,17 @@ class LegalHandoffMiddleware(AgentMiddleware[LegalHandoffState]):
         else:
             return None
 
-        items = _question_items(text)
+        request, _ = _split_request(text)
+        items = _question_items(request)
         excluded = [item for item in items if _legal_match(item)]
         reset = {
             "legal_handoff": False,
             "legal_handoff_items": [],
             "legal_handoff_appended": False,
         }
-        training = _training_match(text)
+        training = next(
+            (match for item in items if (match := _training_match(item))), None
+        )
         if training:
             logger.info("Training opt-out answer triggered by: %s", training.group(0))
             self._track_handoff_metadata("training_optout")
