@@ -1,16 +1,22 @@
 """Reuse completed turns and normalize cross-provider model history."""
 
 import logging
-from typing import Awaitable, Callable
+from typing import Annotated, Any, Awaitable, Callable, cast
 
 from langchain.agents.middleware import ModelFallbackMiddleware
 from langchain.agents.middleware.types import (
+    AgentState,
     ModelRequest,
     ModelResponse,
+    PrivateStateAttr,
 )
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AnyMessage, ToolMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
+from langgraph.channels import UntrackedValue
+from typing_extensions import NotRequired
+
+from src.middleware.retry_middleware import ModelAttemptTimeoutError
 
 logger = logging.getLogger(__name__)
 
@@ -78,8 +84,18 @@ def repair_tool_call_ids(messages: list[AnyMessage]) -> list[AnyMessage]:
     return repaired
 
 
+class ModelFallbackState(AgentState):
+    """Keep primary timeouts local to one agent invocation."""
+
+    model_fallback_timeouts: NotRequired[
+        Annotated[dict[int, ModelAttemptTimeoutError], UntrackedValue, PrivateStateAttr]
+    ]
+
+
 class RepairingModelFallbackMiddleware(ModelFallbackMiddleware):
     """Normalize model history and repair dangling tool calls on fallback."""
+
+    state_schema = ModelFallbackState
 
     def __init__(
         self,
@@ -90,6 +106,14 @@ class RepairingModelFallbackMiddleware(ModelFallbackMiddleware):
         """Configure fallback models and an optional initialized primary model."""
         super().__init__(first_model, *additional_models)
         self.primary_model = primary_model
+
+    def before_agent(self, state: AgentState, runtime: Any) -> dict[str, Any]:
+        """Reset primary timeouts for each new agent run."""
+        return {"model_fallback_timeouts": {}}
+
+    async def abefore_agent(self, state: AgentState, runtime: Any) -> dict[str, Any]:
+        """Reset primary timeouts for each new asynchronous agent run."""
+        return self.before_agent(state, runtime)
 
     def _model_chain(
         self, request: ModelRequest
@@ -121,15 +145,26 @@ class RepairingModelFallbackMiddleware(ModelFallbackMiddleware):
         primary_model, fallback_models = self._model_chain(request)
         if primary_model is not None:
             request = request.override(model=primary_model)
+        timeouts = cast(ModelFallbackState, request.state or {}).get(
+            "model_fallback_timeouts", {}
+        )
+        primary_id = id(request.model)
         last_exception: Exception
-        try:
-            return handler(
-                request.override(
-                    messages=normalize_model_history(request.messages, request.model)
+        if primary_id in timeouts:
+            last_exception = timeouts[primary_id]
+        else:
+            try:
+                return handler(
+                    request.override(
+                        messages=normalize_model_history(
+                            request.messages, request.model
+                        )
+                    )
                 )
-            )
-        except Exception as e:
-            last_exception = e
+            except Exception as e:
+                last_exception = e
+                if isinstance(e, ModelAttemptTimeoutError):
+                    timeouts[primary_id] = e
 
         if fallback_models:
             self._on_fallback(request)
@@ -163,15 +198,26 @@ class RepairingModelFallbackMiddleware(ModelFallbackMiddleware):
         primary_model, fallback_models = self._model_chain(request)
         if primary_model is not None:
             request = request.override(model=primary_model)
+        timeouts = cast(ModelFallbackState, request.state or {}).get(
+            "model_fallback_timeouts", {}
+        )
+        primary_id = id(request.model)
         last_exception: Exception
-        try:
-            return await handler(
-                request.override(
-                    messages=normalize_model_history(request.messages, request.model)
+        if primary_id in timeouts:
+            last_exception = timeouts[primary_id]
+        else:
+            try:
+                return await handler(
+                    request.override(
+                        messages=normalize_model_history(
+                            request.messages, request.model
+                        )
+                    )
                 )
-            )
-        except Exception as e:
-            last_exception = e
+            except Exception as e:
+                last_exception = e
+                if isinstance(e, ModelAttemptTimeoutError):
+                    timeouts[primary_id] = e
 
         if fallback_models:
             self._on_fallback(request)
