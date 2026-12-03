@@ -94,12 +94,18 @@ def _pending_key(messages: list) -> tuple:
     return (*run_part, human_part)
 
 
-# Deep Agents file tools. The docs agent never needs them (0 real uses Nov 14-17),
-# and they reach its own config files (/instructions.md, /skills/).
-_BLOCKED_TOOLS = frozenset(
-    {"ls", "read_file", "write_file", "edit_file", "glob", "grep", "execute", "delete"}
+_UNBOUND_TOOLS = frozenset(
+    {"ls", "write_file", "edit_file", "glob", "grep", "execute", "delete", "task"}
 )
-_UNBOUND_TOOLS = _BLOCKED_TOOLS | {"task"}
+_SKILL_FILES = (
+    "/skills/checkpointer-recipes/SKILL.md",
+    "/skills/deep-agents-memory/SKILL.md",
+    "/skills/docs-page-explanation/SKILL.md",
+    "/skills/langchain-academy/SKILL.md",
+    "/skills/langchain-v1-package-layout/SKILL.md",
+    "/skills/langgraph-graph-api/SKILL.md",
+    "/skills/model-provider-questions/SKILL.md",
+)
 # Tool calls the model produced, by id, so client-forged calls (e.g. an AI message
 # with tool_calls sent as run input) are refused instead of executed.
 _MODEL_TOOL_CALL_TTL_SECONDS = 3600.0
@@ -412,13 +418,13 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[Any]],
     ) -> Any:
-        """Refuse file tools and tool calls the model did not make."""
+        """Allow only shipped skill reads and refuse calls the model did not make."""
         call = request.tool_call or {}
         name, call_id = call.get("name"), call.get("id")
-        # The model is never bound to these (see _UNBOUND_TOOLS), so any call to
-        # one is forged; `task` would start a subagent that has file tools and no
-        # guardrails (Dec 1 probe read /instructions.md that way).
-        if name in _UNBOUND_TOOLS:
+        if name in _UNBOUND_TOOLS or (
+            name == "read_file"
+            and (call.get("args") or {}).get("file_path") not in _SKILL_FILES
+        ):
             logger.warning("Guardrails refused blocked tool %s", name)
             return ToolMessage(
                 content=f"Error: the {name} tool is not available.",
