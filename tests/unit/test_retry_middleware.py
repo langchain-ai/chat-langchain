@@ -357,3 +357,39 @@ def test_prefilling_value_error_advances_to_fallback_once(model_name):
 
     assert result.model_response is answer
     assert calls == [primary, fallback_model]
+
+
+@pytest.mark.parametrize("stall", [None, "before output", "after output"])
+def test_fireworks_attempt_deadline_tracks_generation_progress(stall):
+    from langchain_core.messages import AIMessageChunk
+    from langchain_core.outputs import ChatGenerationChunk
+    from langchain_fireworks import ChatFireworks
+
+    class StreamingFireworks(ChatFireworks):
+        async def _astream(self, *args, **kwargs):
+            if stall == "before output":
+                await asyncio.Future()
+            for _ in range(3):
+                await asyncio.sleep(0.04)
+                yield ChatGenerationChunk(message=AIMessageChunk(content="chunk"))
+                if stall == "after output":
+                    await asyncio.Future()
+
+    model = StreamingFireworks(model="test", api_key="test")
+    request = ModelRequest(model=model, messages=[HumanMessage(content="Question")])
+    calls = []
+
+    async def handler(request):
+        calls.append(request)
+        message = await request.model.ainvoke(request.messages)
+        return ModelResponse(result=[message])
+
+    retry = ModelRetryMiddleware(initial_delay=0, attempt_deadline=0.1)
+    if stall:
+        with pytest.raises(ModelAttemptTimeoutError):
+            asyncio.run(retry.awrap_model_call(request, handler))
+    else:
+        result = asyncio.run(retry.awrap_model_call(request, handler))
+        assert result.result[-1].content == "chunkchunkchunk"
+
+    assert len(calls) == 1
