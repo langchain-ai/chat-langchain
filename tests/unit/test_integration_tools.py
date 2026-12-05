@@ -2,11 +2,16 @@
 
 import re
 
+import httpx
 import pytest
 
 from scripts.build_integration_index import _extract_classes
 from src.tools import integration_tools
-from src.tools.integration_tools import find_candidates, read_integration_page
+from src.tools.integration_tools import (
+    find_candidates,
+    read_docs_page,
+    read_integration_page,
+)
 
 
 def _paths(name: str, language: str = "python") -> list[str]:
@@ -268,3 +273,63 @@ async def test_alternate_page_url_reads_exact_page(
         page = await read_integration_page.ainvoke({"name": url})
         assert page.startswith(f"Page: {url}\n")
         assert f"# page {url.removeprefix(integration_tools.DOCS_BASE_URL)}" in page
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "/oss/deepagents/code/config.md#configuration",
+        "https://docs.langchain.com/oss/deepagents/code/config.mdx?view=all#toml",
+    ],
+)
+async def test_read_docs_page_returns_bounded_markdown(monkeypatch, reference):
+    url = "https://docs.langchain.com/oss/deepagents/code/config"
+    markdown = "# Configuration\nUse TOML for configuration."
+
+    def serve(request):
+        assert str(request.url) == f"{url}.md"
+        return httpx.Response(200, text=f"> Documentation Index\n\n{markdown} Extra.")
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        integration_tools.httpx,
+        "AsyncClient",
+        lambda **kwargs: client(transport=httpx.MockTransport(serve), **kwargs),
+    )
+    monkeypatch.setattr(integration_tools, "_page_cache", {})
+    monkeypatch.setattr(integration_tools, "MAX_PAGE_CHARS", len(markdown))
+    assert await read_docs_page.ainvoke({"reference": reference}) == (
+        f"Page: {url}\n\n{markdown}\n\n[page truncated]"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reference", "location", "expected"),
+    [
+        ("https://example.com/config", None, "Invalid documentation reference"),
+        ("https://[invalid/config", None, "Invalid documentation reference"),
+        ("/config", "https://example.com/config.md", "could not be read"),
+        ("/config", "http://docs.langchain.com/config.md", "could not be read"),
+        ("/config", None, "could not be read"),
+    ],
+)
+async def test_docs_reader_rejects_invalid_references_and_responses(
+    monkeypatch, reference, location, expected
+):
+    def serve(request):
+        assert reference == "/config"
+        assert str(request.url) == "https://docs.langchain.com/config.md"
+        if location:
+            return httpx.Response(302, headers={"Location": location})
+        return httpx.Response(200, headers={"Content-Type": "text/html"}, text="<html>")
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        integration_tools.httpx,
+        "AsyncClient",
+        lambda **kwargs: client(transport=httpx.MockTransport(serve), **kwargs),
+    )
+    monkeypatch.setattr(integration_tools, "_page_cache", {})
+    assert expected in await read_docs_page.ainvoke({"reference": reference})

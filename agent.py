@@ -20,7 +20,7 @@ from src.middleware.search_result_trim_middleware import SearchResultTrimMiddlew
 from src.middleware.summarization_middleware import CustomSummarizationMiddleware
 from src.middleware.tool_name_repair_middleware import ToolNameRepairMiddleware
 from src.prompts.context_summary_prompt import context_summary_prompt
-from src.tools.integration_tools import read_integration_page
+from src.tools.integration_tools import read_docs_page, read_integration_page
 from src.tools.pricing_tools import fetch_langchain_pricing
 from src.tools.pylon_tools import get_support_article_content, search_support_articles
 from src.utils.trace_root_metadata import build_docs_agent_trace_metadata
@@ -32,6 +32,7 @@ docs_agent_tools = [
     get_support_article_content,
     fetch_langchain_pricing,
     read_integration_page,
+    read_docs_page,
 ]
 
 docs_agent_middleware = [

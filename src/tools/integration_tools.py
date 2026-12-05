@@ -179,6 +179,18 @@ def _strip_preamble(markdown: str) -> str:
     return "\n".join(lines[i:]).strip()
 
 
+async def _require_docs_origin(request: httpx.Request) -> None:
+    """Check the origin before sending the initial request or a redirect."""
+    if (request.url.scheme, request.url.host, request.url.port) != (
+        "https",
+        "docs.langchain.com",
+        None,
+    ):
+        raise ValueError(
+            "Documentation requests must stay on https://docs.langchain.com"
+        )
+
+
 async def _fetch_page(path: str) -> str:
     """Fetch a page's markdown (cached per process)."""
     now = time.monotonic()
@@ -186,13 +198,50 @@ async def _fetch_page(path: str) -> str:
         hit = _page_cache.get(path)
         if hit and now - hit[0] < _CACHE_TTL_SECONDS:
             return hit[1]
-    async with httpx.AsyncClient(follow_redirects=True) as client:
+    async with httpx.AsyncClient(
+        follow_redirects=True, event_hooks={"request": [_require_docs_origin]}
+    ) as client:
         response = await client.get(f"{DOCS_BASE_URL}{path}.md", timeout=TIMEOUT)
         response.raise_for_status()
         text = _strip_preamble(response.text)
+        if not text or "text/html" in response.headers.get("content-type", "").lower():
+            raise ValueError("Documentation response did not contain Markdown")
     with _cache_lock:
         _page_cache[path] = (now, text)
     return text
+
+
+def _limit_page(page: str) -> str:
+    """Limit page content returned to the agent."""
+    if len(page) > MAX_PAGE_CHARS:
+        return page[:MAX_PAGE_CHARS].rstrip() + "\n\n[page truncated]"
+    return page
+
+
+@tool
+async def read_docs_page(reference: str) -> str:
+    """Read Markdown for a known docs.langchain.com path or URL, including Deep Agents Code pages omitted from the docs filesystem."""
+    try:
+        parts = urlsplit(reference.strip())
+        if (parts.scheme or parts.netloc) and (
+            parts.scheme not in ("http", "https")
+            or parts.netloc.lower() != "docs.langchain.com"
+        ):
+            raise ValueError("Unsupported documentation URL")
+        path = re.sub(r"\.mdx?$", "", parts.path.strip("/"))
+        if not path or re.search(r"[\s\\]", path):
+            raise ValueError("Invalid documentation path")
+    except ValueError:
+        return "Invalid documentation reference. Provide a docs path or a docs.langchain.com URL."
+
+    path = f"/{path}"
+    url = f"{DOCS_BASE_URL}{path}"
+    try:
+        page = await _fetch_page(path)
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
+        logger.warning("documentation page fetch failed for %s: %s", path, exc)
+        return f"Page: {url}\nThe documentation page could not be read."
+    return f"Page: {url}\n\n{_limit_page(page)}"
 
 
 @tool
@@ -223,9 +272,7 @@ async def read_integration_page(
             f"Best match: {DOCS_BASE_URL}{top['path']} ({top['title']}), but it could not be "
             f"read right now. Other matching pages (pass a URL as name to read it):\n{others}"
         )
-    if len(page) > MAX_PAGE_CHARS:
-        page = page[:MAX_PAGE_CHARS].rstrip() + "\n\n[page truncated]"
     header = f"Page: {DOCS_BASE_URL}{top['path']}\nTitle: {top['title']}\n"
     if others:
         header += f"Other matching pages (pass a URL as name to read it):\n{others}\n"
-    return f"{header}\n{page}"
+    return f"{header}\n{_limit_page(page)}"
