@@ -18,6 +18,16 @@ BAD = "https://docs.langchain.com/missing#details"
 TARGET = "src.middleware.link_validation_middleware._check_urls_async"
 
 
+@pytest.fixture(autouse=True)
+def no_anchor_fetch():
+    """Anchor repair reads live pages; these tests cover link removal only."""
+    with patch(
+        "src.middleware.link_validation_middleware._resolve_fragments",
+        AsyncMock(return_value={}),
+    ):
+        yield
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("block_content", [False, True])
 async def test_mixed_links_preserve_prose_metadata_and_non_text_blocks(block_content):
