@@ -5,14 +5,24 @@ import logging
 import re
 from typing import Any
 
+import httpx
 from langchain.agents.middleware import AgentMiddleware, AgentState
 from langchain_core.messages import AIMessage
 from langgraph.runtime import Runtime
 
-from src.tools.link_check_tools import _canonicalize_docs_url, _check_urls_async
+from src.tools.anchor_tools import resolve_fragments
+from src.tools.link_check_tools import (
+    MAX_REDIRECTS,
+    USER_AGENT,
+    _assert_public_destination,
+    _canonicalize_docs_url,
+    _check_urls_async,
+)
 
 logger = logging.getLogger(__name__)
 VALIDATION_BUDGET = 5.0
+# Anchor repair is optional: it never holds up link validation past this.
+ANCHOR_BUDGET = 2.0
 # One character per repetition: a nested `+` here backtracks exponentially when a
 # markdown link is not closed by a recognized delimiter.
 _URL = r"https?://(?:[^\s<>`\[\]()）]|\([^\s<>`\[\]()）]*\))+"
@@ -73,6 +83,33 @@ def _canonicalize_links(text: str) -> str:
         segment if code else _LINK.sub(replace, segment)
         for code, segment in _segments(text)
     )
+
+
+def _replace_urls(text: str, fixes: dict[str, str]) -> str:
+    """Swap repaired destinations into prose links, leaving code untouched."""
+
+    def replace(match: re.Match) -> str:
+        url = _url(match)
+        if url not in fixes:
+            return match[0]
+        group = "markdown" if match["markdown"] else "auto" if match["auto"] else "bare"
+        start = match.start(group) - match.start()
+        return match[0][:start] + fixes[url] + match[0][start + len(url) :]
+
+    return "".join(
+        segment if code else _LINK.sub(replace, segment)
+        for code, segment in _segments(text)
+    )
+
+
+async def _resolve_fragments(urls: list[str], timeout: float) -> dict[str, str]:
+    async with httpx.AsyncClient(
+        headers={"User-Agent": USER_AGENT},
+        follow_redirects=True,
+        max_redirects=MAX_REDIRECTS,
+        event_hooks={"request": [_assert_public_destination]},
+    ) as client:
+        return await resolve_fragments(client, urls, timeout)
 
 
 def _remove_invalid(text: str, invalid: set[str]) -> str:
@@ -184,28 +221,41 @@ class LinkValidationMiddleware(AgentMiddleware):
         ]
         if not urls and not invalid:
             return None
+        fixes: dict[str, str] = {}
         try:
             if urls:
-                results = await asyncio.wait_for(
-                    _check_urls_async(urls, VALIDATION_BUDGET),
+                checked, anchors = await asyncio.wait_for(
+                    asyncio.gather(
+                        _check_urls_async(urls, VALIDATION_BUDGET),
+                        asyncio.wait_for(
+                            _resolve_fragments(urls, ANCHOR_BUDGET), ANCHOR_BUDGET
+                        ),
+                        return_exceptions=True,
+                    ),
                     timeout=VALIDATION_BUDGET,
                 )
+                if isinstance(checked, BaseException):
+                    raise checked
                 invalid.update(
                     result.url
-                    for result in results
+                    for result in checked
                     if not result.valid and not result.operational_failure
                 )
+                if isinstance(anchors, dict):
+                    fixes = {k: v for k, v in anchors.items() if k not in invalid}
         except Exception:
             logger.warning(
                 "Final-answer link validation failed; preserving unchecked links",
                 exc_info=True,
             )
-        if not invalid and canonical_texts == texts:
+        if not invalid and not fixes and canonical_texts == texts:
             return None
 
         def rewrite(text: str) -> str:
             canonical = _canonicalize_links(text)
-            return _remove_invalid(canonical, invalid) if invalid else canonical
+            if invalid:
+                canonical = _remove_invalid(canonical, invalid)
+            return _replace_urls(canonical, fixes) if fixes else canonical
 
         updated: str | list[str | dict]
         if isinstance(content, str):
