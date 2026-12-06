@@ -160,7 +160,23 @@ _ORIGINAL_SCOPE_THREADS = _ia._scope_threads
 _INSTALLED = False
 
 
+def _run_webhook(value: Any) -> Any:
+    """The caller-set ``webhook`` on a run-create payload (top level or in ``kwargs``)."""
+    if not isinstance(value, dict):
+        return None
+    kwargs = value.get("kwargs")
+    if isinstance(kwargs, dict) and kwargs.get("webhook"):
+        return kwargs.get("webhook")
+    return value.get("webhook") or None
+
+
 async def _limited_scope_threads(ctx: Any, value: Any) -> Any:
+    # Chat LangChain never uses run webhooks. The platform lets any caller set
+    # one, and the server then POSTs to that URL from inside the cluster
+    # (Dec 5 probes reached kubernetes.default.svc and 10.0.0.1). Reject runs
+    # that carry one, for every caller, before anything is stored or queued.
+    if ctx.action == "create_run" and _run_webhook(value):
+        raise _ia._http_exception(_ia.ManagedAuthError(422, "Run webhooks are not supported."))
     result = await _ORIGINAL_SCOPE_THREADS(ctx, value)
     if ctx.action == "create_run" and _is_limited_user(ctx.user):
         key = _ia._thread_owner_key(ctx.user)
