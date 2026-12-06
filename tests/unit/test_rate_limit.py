@@ -151,3 +151,16 @@ class TestForwardedIp(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRecursionClamp(unittest.TestCase):
+    def test_clamps_only_large_limits(self):
+        v = {"kwargs": {"config": {"recursion_limit": 100000}}}
+        rate_limit._clamp_recursion_limit(v)
+        self.assertEqual(v["kwargs"]["config"]["recursion_limit"], 1000)
+        for keep in (100, 1000, None, "x", True):
+            v = {"kwargs": {"config": {"recursion_limit": keep}}}
+            rate_limit._clamp_recursion_limit(v)
+            self.assertEqual(v["kwargs"]["config"]["recursion_limit"], keep)
+        for odd in ({}, {"kwargs": None}, {"kwargs": {"config": None}}, None, []):
+            rate_limit._clamp_recursion_limit(odd)  # no error
