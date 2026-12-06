@@ -170,6 +170,24 @@ def _run_webhook(value: Any) -> Any:
     return value.get("webhook") or None
 
 
+MAX_RECURSION_LIMIT = 1000  # the web app sends 100; the platform default is 1000
+
+
+def _clamp_recursion_limit(value: Any) -> None:
+    """Cap a caller-set ``config.recursion_limit`` (Dec 5 audit: guests could send 100000)."""
+    if not isinstance(value, dict):
+        return
+    kwargs = value.get("kwargs")
+    config = kwargs.get("config") if isinstance(kwargs, dict) else None
+    if not isinstance(config, dict):
+        return
+    limit = config.get("recursion_limit")
+    if isinstance(limit, bool) or not isinstance(limit, (int, float)):
+        return
+    if limit > MAX_RECURSION_LIMIT:
+        config["recursion_limit"] = MAX_RECURSION_LIMIT
+
+
 async def _limited_scope_threads(ctx: Any, value: Any) -> Any:
     # Chat LangChain never uses run webhooks. The platform lets any caller set
     # one, and the server then POSTs to that URL from inside the cluster
@@ -177,6 +195,8 @@ async def _limited_scope_threads(ctx: Any, value: Any) -> Any:
     # that carry one, for every caller, before anything is stored or queued.
     if ctx.action == "create_run" and _run_webhook(value):
         raise _ia._http_exception(_ia.ManagedAuthError(422, "Run webhooks are not supported."))
+    if ctx.action == "create_run":
+        _clamp_recursion_limit(value)
     result = await _ORIGINAL_SCOPE_THREADS(ctx, value)
     if ctx.action == "create_run" and _is_limited_user(ctx.user):
         key = _ia._thread_owner_key(ctx.user)
