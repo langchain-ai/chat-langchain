@@ -78,6 +78,28 @@ class TestRunLimit(unittest.TestCase):
                 self._run(user)
 
 
+    def test_webhook_rejected_for_everyone(self):
+        guest = SimpleNamespace(mda_user_id="guest:w", identity="guest:w", permissions=[])
+        with patch.object(ia, "_is_unscoped_principal", return_value=False), patch(
+            "managed_deepagents._identity_auth.is_studio_user", return_value=False
+        ), patch.object(ia, "_thread_owner_key", return_value="guest:w"):
+            for payload in (
+                {"metadata": {}, "kwargs": {"webhook": "https://kubernetes.default.svc/x"}},
+                {"metadata": {}, "webhook": "http://10.0.0.1/"},
+            ):
+                with self.assertRaises(Exception) as cm:
+                    asyncio.run(ia._scope_threads(_ctx(guest), payload))
+                self.assertEqual(getattr(cm.exception, "status_code", None), 422)
+            # no webhook / empty webhook / non-run actions pass
+            asyncio.run(ia._scope_threads(_ctx(guest), {"metadata": {}, "kwargs": {"webhook": None}}))
+            asyncio.run(ia._scope_threads(_ctx(guest, "update"), {"metadata": {}, "webhook": "x"}))
+        studio = SimpleNamespace(mda_user_id="studio", identity="studio", permissions=[])
+        with patch.object(ia, "_is_unscoped_principal", return_value=True):
+            with self.assertRaises(Exception) as cm:
+                asyncio.run(ia._scope_threads(_ctx(studio), {"metadata": {}, "kwargs": {"webhook": "https://x"}}))
+            self.assertEqual(getattr(cm.exception, "status_code", None), 422)
+
+
 class TestMintLimit(unittest.TestCase):
     def test_mint_429_after_cap(self):
         import guest_auth
