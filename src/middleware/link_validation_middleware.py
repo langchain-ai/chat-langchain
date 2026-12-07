@@ -3,13 +3,15 @@
 import asyncio
 import logging
 import re
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
 from langchain.agents.middleware import AgentMiddleware, AgentState
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
 from langgraph.runtime import Runtime
 
+from src.middleware.tool_retry_middleware import FILESYSTEM_TOOL
 from src.tools.anchor_tools import resolve_fragments
 from src.tools.link_check_tools import (
     MAX_REDIRECTS,
@@ -102,6 +104,222 @@ def _replace_urls(text: str, fixes: dict[str, str]) -> str:
     )
 
 
+_TRANSLATE = re.compile(
+    r"\b(?:translat(?:e|ion)|traduc\w*|traduz\w*|tradui\w*|übersetz\w*)\b|翻[译譯]|翻訳|번역",
+    re.IGNORECASE,
+)
+_PAGE = re.compile(
+    r"\b(?:page|página|seite|docs|documentation)\b|页[面網]?|頁|文档|ページ|페이지",
+    re.IGNORECASE,
+)
+_PARTIAL = re.compile(
+    r"\b(?:this|that|the|first|next|last|only|one)\s+(?:section|paragraph|excerpt|snippet|sentence)\b"
+    r"|\b(?:esta|este|la|el|solo)\s+(?:sección|párrafo)\b"
+    r"|\b(?:cet|ce|un)\s+extrait\b|\bdiesen\s+abschnitt\b"
+    r"|这一段|這一段|只翻[译譯]|段落|片段",
+    re.IGNORECASE,
+)
+_CONTINUE = re.compile(
+    r"(?:please\s+)?(?:continue|keep going|next section|continúa|continuez|继续|繼續|下一节|下一節|続けて|계속)[.!。！]?",
+    re.IGNORECASE,
+)
+_TAG = re.compile(
+    r"(?<!\\)<(?P<closing>/)?(?P<name>AccordionGroup|Accordion|Callout|CardGroup|"
+    r"Card|CodeGroup|Columns|Frame|Icon|Info|Note|Steps|Step|Tabs|Tab|Tip|Tooltip|Warning|"
+    r"Expandable|Panel|ParamField|ResponseField|RequestExample|ResponseExample)(?=[\s/>])"
+    r"""(?P<attrs>(?:[^<>"']|"[^"]*"|'[^']*'){0,1000})>"""
+)
+_CODE_OR_TAG = re.compile(rf"(?:{_CODE.pattern})|(?:{_TAG.pattern})", _CODE.flags)
+_ATTR = re.compile(
+    r"""(?:^|\s)(title|href|tip|content|cta|description)\s*=\s*(?:"([^"]*)"|'([^']*)')"""
+)
+_CALLOUTS = ("Tip", "Note", "Info", "Warning", "Callout")
+_LABELS = {
+    "es": ("Consejo", "Nota", "Información", "Advertencia", "Aviso"),
+    "zh": ("提示", "注意", "信息", "警告", "提醒"),
+    "ja": ("ヒント", "注記", "情報", "警告", "補足"),
+    "ko": ("팁", "참고", "정보", "경고", "안내"),
+    "fr": ("Conseil", "Note", "Information", "Avertissement", "Remarque"),
+    "pt": ("Dica", "Nota", "Informação", "Aviso", "Atenção"),
+    "de": ("Tipp", "Hinweis", "Information", "Warnung", "Anmerkung"),
+}
+_TARGET_LANGUAGE = re.compile(
+    r"(?:\b(?:to|into|in|al|en|para|auf)\s+)"
+    r"(spanish|español|chinese|japanese|korean|french|français|portuguese|português|german|deutsch|english)\b"
+    r"|(?:成|為|为)(中文|英文|日文|韩文)",
+    re.IGNORECASE,
+)
+_LANGUAGE_CODES = {
+    "spanish": "es",
+    "español": "es",
+    "chinese": "zh",
+    "中文": "zh",
+    "japanese": "ja",
+    "日文": "ja",
+    "korean": "ko",
+    "韩文": "ko",
+    "french": "fr",
+    "français": "fr",
+    "portuguese": "pt",
+    "português": "pt",
+    "german": "de",
+    "deutsch": "de",
+    "english": "en",
+    "英文": "en",
+}
+
+
+def _translation_request(messages: list[AnyMessage]) -> str | None:
+    read_docs = False
+    for message in reversed(messages):
+        if isinstance(message, ToolMessage) and message.name == FILESYSTEM_TOOL:
+            read_docs = True
+        if not isinstance(message, HumanMessage):
+            continue
+        request, *context = re.split(
+            r"\s---\s|Context about the user's current page:", message.text, maxsplit=1
+        )
+        request = request.strip()
+        if _CONTINUE.fullmatch(request):
+            continue
+        docs_embed = bool(
+            context
+            and (
+                "https://docs.langchain.com/" in context[0]
+                or "https://reference.langchain.com/" in context[0]
+            )
+        )
+        if (
+            _TRANSLATE.search(request)
+            and (
+                docs_embed
+                or (
+                    _PAGE.search(request)
+                    and (read_docs or "https://docs.langchain.com/" in request)
+                )
+            )
+            and not _PARTIAL.search(request)
+        ):
+            return request
+        return None
+    return None
+
+
+def _callout_labels(request: str) -> dict[str, str]:
+    target = _TARGET_LANGUAGE.search(request)
+    if target:
+        language = _LANGUAGE_CODES[(target[1] or target[2]).lower()]
+    else:
+        language = next(
+            (
+                code
+                for code, pattern in (
+                    ("ja", r"[\u3040-\u30ff]"),
+                    ("ko", r"[\uac00-\ud7af]"),
+                    ("zh", r"[\u4e00-\u9fff]"),
+                    ("fr", r"\btradui"),
+                    ("pt", r"\btraduz"),
+                    ("de", r"\bübersetz"),
+                    ("es", r"\btraduc"),
+                )
+                if re.search(pattern, request, re.IGNORECASE)
+            ),
+            "en",
+        )
+    return dict(zip(_CALLOUTS, _LABELS.get(language, _CALLOUTS), strict=True))
+
+
+@dataclass
+class _Component:
+    name: str
+    attrs: dict[str, str] = field(default_factory=dict)
+    parts: list[str] = field(default_factory=list)
+    step: int = 0
+
+
+def _prefix_lines(text: str, prefix: str) -> str:
+    return "\n".join(
+        prefix + line if line else prefix.rstrip()
+        for line in text.strip("\n").splitlines()
+    )
+
+
+def _format_body(body: str, prefix: str) -> str:
+    chunks = []
+    prose: list[str] = []
+    for code, segment in _segments(body):
+        match = _CODE.match(segment) if code else None
+        if match and match["fence"]:
+            chunks.append(_prefix_lines("".join(prose), prefix))
+            chunks.append("\n\n" + segment + "\n")
+            prose.clear()
+        else:
+            prose.append(segment)
+    chunks.append(_prefix_lines("".join(prose), prefix))
+    return "".join(chunks)
+
+
+def _render_component(
+    component: _Component, parent: _Component, labels: dict[str, str]
+) -> str:
+    name, attrs = component.name, component.attrs
+    body = "".join(component.parts)
+    title = attrs.get("title", "")
+    if name in labels:
+        label = title or labels[name]
+        return f"\n\n> **{label}:**\n{_format_body(body, '> ')}\n\n"
+    if name == "Tooltip":
+        tip = attrs.get("tip") or attrs.get("content")
+        href = attrs.get("href")
+        if href:
+            tip = f"[{tip or attrs.get('cta') or href}](<{href}>)"
+        return f"{body} ({tip})" if tip else body
+    if name == "Card" and attrs.get("href"):
+        href = attrs["href"]
+        title = (title or href).replace("[", r"\[").replace("]", r"\]")
+        description = attrs.get("description")
+        if description:
+            body = f"{description}\n\n{body}"
+        return f"\n\n- [{title}](<{href}>)\n\n{_format_body(body, '  ')}\n\n"
+    if name == "Step":
+        parent.step += 1
+        marker = f"{parent.step}. "
+        return f"\n\n{marker}**{title}**\n\n{_format_body(body, ' ' * len(marker))}\n\n"
+    if title:
+        return f"\n\n**{title}**\n\n{body}\n\n"
+    return body
+
+
+def _render_translation(text: str, labels: dict[str, str]) -> str:
+    stack = [_Component("")]
+    start = 0
+    for token in _CODE_OR_TAG.finditer(text):
+        stack[-1].parts.append(text[start : token.start()])
+        start = token.end()
+        name = token["name"]
+        if not name:
+            stack[-1].parts.append(token[0])
+        elif token["closing"]:
+            if stack[-1].name == name:
+                component = stack.pop()
+                stack[-1].parts.append(_render_component(component, stack[-1], labels))
+        else:
+            attrs = {
+                match[1]: match[2] if match[2] is not None else match[3]
+                for match in _ATTR.finditer(token["attrs"])
+            }
+            component = _Component(name, attrs)
+            if not token["attrs"].rstrip().endswith("/"):
+                stack.append(component)
+            elif name != "Icon":
+                stack[-1].parts.append(_render_component(component, stack[-1], labels))
+    stack[-1].parts.append(text[start:])
+    while len(stack) > 1:
+        component = stack.pop()
+        stack[-1].parts.append(_render_component(component, stack[-1], labels))
+    return "".join(stack[0].parts)
+
+
 async def _resolve_fragments(urls: list[str], timeout: float) -> dict[str, str]:
     async with httpx.AsyncClient(
         headers={"User-Agent": USER_AGENT},
@@ -182,7 +400,7 @@ class LinkValidationMiddleware(AgentMiddleware):
     async def aafter_model(
         self, state: AgentState, runtime: Runtime
     ) -> dict[str, Any] | None:
-        """Replace invalid final-answer links in the existing message."""
+        """Format page translations and validate final-answer links."""
         messages = state.get("messages", [])
         if not messages or not isinstance(messages[-1], AIMessage):
             return None
@@ -201,7 +419,15 @@ class LinkValidationMiddleware(AgentMiddleware):
                 and isinstance(block.get("text"), str)
             )
         ]
-        canonical_texts = [_canonicalize_links(text) for text in texts]
+        request = _translation_request(messages)
+        labels = _callout_labels(request) if request else None
+
+        def prepare(text: str) -> str:
+            if labels is not None:
+                text = _render_translation(text, labels)
+            return _canonicalize_links(text)
+
+        canonical_texts = [prepare(text) for text in texts]
         urls = list(
             dict.fromkeys(
                 _url(m)
@@ -219,7 +445,7 @@ class LinkValidationMiddleware(AgentMiddleware):
         urls = [
             url for url in urls if url.split(":", 1)[0].lower() in {"http", "https"}
         ]
-        if not urls and not invalid:
+        if not urls and not invalid and canonical_texts == texts:
             return None
         fixes: dict[str, str] = {}
         try:
@@ -251,20 +477,20 @@ class LinkValidationMiddleware(AgentMiddleware):
         if not invalid and not fixes and canonical_texts == texts:
             return None
 
-        def rewrite(text: str) -> str:
-            canonical = _canonicalize_links(text)
+        def rewrite(canonical: str) -> str:
             if invalid:
                 canonical = _remove_invalid(canonical, invalid)
             return _replace_urls(canonical, fixes) if fixes else canonical
 
         updated: str | list[str | dict]
         if isinstance(content, str):
-            updated = rewrite(content)
+            updated = rewrite(canonical_texts[0])
         else:
+            prepared = iter(canonical_texts)
             updated = [
-                rewrite(block)
+                rewrite(next(prepared))
                 if isinstance(block, str)
-                else {**block, "text": rewrite(block["text"])}
+                else {**block, "text": rewrite(next(prepared))}
                 if isinstance(block, dict)
                 and block.get("type") == "text"
                 and isinstance(block.get("text"), str)
