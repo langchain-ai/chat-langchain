@@ -675,3 +675,90 @@ async def test_mailto_and_relative_markdown_links_are_unchanged():
         {"messages": [AIMessage(content=text)]}, None
     )
     assert result is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("continuation", [False, True])
+async def test_page_translation_renders_components_in_final_answer(continuation):
+    fence = "```mdx\n<LayoutGrid>示例</LayoutGrid>\n```\n"
+    text = (
+        "# 消息\n"
+        '<Icon icon="user" size={16} />\n'
+        '<Tip>保留 `<Tip>` 和 <Tooltip tip="详细信息">提示</Tooltip>。</Tip>\n'
+        "<LayoutGrid columns={2}>\n布局说明\n"
+        '<Tabs><Tab title="Python">\n'
+        f'{fence}</Tab><Tab title="JavaScript">第二个示例</Tab></Tabs>\n'
+        "</LayoutGrid>\n<LayoutDivider />\n"
+        '<CardGroup><Card title="指南" href="/guide#intro">阅读指南</Card></CardGroup>\n'
+        '<Accordion title="详情">阅读详情</Accordion>\n'
+        '<CodeGroup><Tab title="`invoke`">调用</Tab></CodeGroup>\n'
+        '<Steps><Step title="准备">第一步的说明</Step>'
+        '<Step title="运行">第二步的说明</Step></Steps>\n'
+        "下一节：工具消息"
+    )
+    request = (
+        "翻译Messages\n\n---\n"
+        "Note: The user is asking this question while viewing the following documentation page: "
+        "https://docs.langchain.com/oss/python/langchain/messages"
+    )
+    messages = [HumanMessage(content=request)]
+    if continuation:
+        messages.extend(
+            [
+                AIMessage(content="下一节：消息类型"),
+                HumanMessage(content="继续"),
+            ]
+        )
+    agent = create_agent(
+        FakeMessagesListChatModel(
+            responses=[AIMessage(content=[{"type": "text", "text": text}])]
+        ),
+        middleware=[LinkValidationMiddleware()],
+    )
+    result = await agent.ainvoke({"messages": messages})
+    translated = result["messages"][-1].content[0]["text"]
+    assert fence in translated
+    assert "> **提示:**\n> 保留 `<Tip>` 和 提示 (详细信息)。" in translated
+    assert "**Python**" in translated and "**JavaScript**" in translated
+    assert translated.index("布局说明") < translated.index("**Python**")
+    assert translated.index("**Python**") < translated.index(fence)
+    assert translated.index(fence) < translated.index("**JavaScript**")
+    assert "第二个示例" in translated
+    assert "- [指南](</guide#intro>)" in translated
+    assert "阅读指南" in translated
+    assert "**详情**" in translated and "阅读详情" in translated
+    assert "**`invoke`**" in translated and "调用" in translated
+    assert "1. **准备**" in translated and "第一步的说明" in translated
+    assert "2. **运行**" in translated and "第二步的说明" in translated
+    assert "<" not in translated.replace(fence, "").replace("`<Tip>`", "").replace(
+        "</guide#intro>", ""
+    )
+    assert translated.endswith("下一节：工具消息")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_text",
+    [
+        "Explain this page\n---\nNote: Viewing https://docs.langchain.com/page",
+        "Translate this paragraph\n---\nNote: Viewing https://docs.langchain.com/page",
+        "Translate this page at https://example.com/?next=https://docs.langchain.com/page",
+        "Translate this page at https://reference.langchain.com/page",
+        "Translate this page\n---\nNote: Viewing https://example.com/?next=https://docs.langchain.com/page",
+        "Translate this page\n---\nNote: Viewing https://example.com/?next=https://reference.langchain.com/page",
+        "Translate this page\n---\nNote: Viewing http://docs.langchain.com/page",
+    ],
+)
+async def test_component_markup_outside_full_page_translations_is_unchanged(
+    request_text,
+):
+    result = await LinkValidationMiddleware().aafter_model(
+        {
+            "messages": [
+                HumanMessage(content=request_text),
+                AIMessage(content="<Tip>Text</Tip>"),
+            ]
+        },
+        None,
+    )
+    assert result is None
