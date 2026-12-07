@@ -5,6 +5,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from langchain.agents.middleware import AgentMiddleware, AgentState
@@ -124,9 +125,7 @@ _CONTINUE = re.compile(
     re.IGNORECASE,
 )
 _TAG = re.compile(
-    r"(?<!\\)<(?P<closing>/)?(?P<name>AccordionGroup|Accordion|Callout|CardGroup|"
-    r"Card|CodeGroup|Columns|Frame|Icon|Info|Note|Steps|Step|Tabs|Tab|Tip|Tooltip|Warning|"
-    r"Expandable|Panel|ParamField|ResponseField|RequestExample|ResponseExample)(?=[\s/>])"
+    r"(?<!\\)<(?P<closing>/)?(?P<name>[A-Z][A-Za-z0-9]*[a-z][A-Za-z0-9]*)(?=[\s/>])"
     r"""(?P<attrs>(?:[^<>"']|"[^"]*"|'[^']*'){0,1000})>"""
 )
 _CODE_OR_TAG = re.compile(rf"(?:{_CODE.pattern})|(?:{_TAG.pattern})", _CODE.flags)
@@ -169,6 +168,17 @@ _LANGUAGE_CODES = {
 }
 
 
+def _has_docs_url(text: str, hosts: set[str]) -> bool:
+    for match in re.finditer(_URL, text, re.IGNORECASE):
+        try:
+            url = urlparse(match[0])
+            if url.scheme == "https" and url.hostname in hosts:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def _translation_request(messages: list[AnyMessage]) -> str | None:
     read_docs = False
     for message in reversed(messages):
@@ -184,9 +194,8 @@ def _translation_request(messages: list[AnyMessage]) -> str | None:
             continue
         docs_embed = bool(
             context
-            and (
-                "https://docs.langchain.com/" in context[0]
-                or "https://reference.langchain.com/" in context[0]
+            and _has_docs_url(
+                context[0], {"docs.langchain.com", "reference.langchain.com"}
             )
         )
         if (
@@ -195,7 +204,7 @@ def _translation_request(messages: list[AnyMessage]) -> str | None:
                 docs_embed
                 or (
                     _PAGE.search(request)
-                    and (read_docs or "https://docs.langchain.com/" in request)
+                    and (read_docs or _has_docs_url(request, {"docs.langchain.com"}))
                 )
             )
             and not _PARTIAL.search(request)
