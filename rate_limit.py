@@ -188,6 +188,38 @@ def _clamp_recursion_limit(value: Any) -> None:
         config["recursion_limit"] = MAX_RECURSION_LIMIT
 
 
+ALLOWED_INPUT_KEYS = frozenset({"messages"})  # all the web app and docs embed send
+
+
+def _strip_caller_state(value: Any) -> list[str]:
+    """Keep only ``messages`` in a run's input; drop caller-set state updates.
+
+    Dec 8 probes set graph state through run input (``skills_metadata``,
+    ``pinned_skills``, ``files``, ``jump_to``, a legacy ``input`` key); caller
+    ``skills_metadata`` text was rendered into the system prompt's skills block.
+    ``command.update`` / ``command.goto`` write state the same way. Returns the
+    dropped key names (for logging/tests).
+    """
+    if not isinstance(value, dict):
+        return []
+    kwargs = value.get("kwargs")
+    if not isinstance(kwargs, dict):
+        return []
+    dropped: list[str] = []
+    run_input = kwargs.get("input")
+    if isinstance(run_input, dict):
+        for key in [k for k in run_input if k not in ALLOWED_INPUT_KEYS]:
+            run_input.pop(key, None)
+            dropped.append(key)
+    command = kwargs.get("command")
+    if isinstance(command, dict):
+        for key in ("update", "goto"):
+            if command.get(key) is not None:
+                command.pop(key, None)
+                dropped.append(f"command.{key}")
+    return dropped
+
+
 async def _limited_scope_threads(ctx: Any, value: Any) -> Any:
     # Chat LangChain never uses run webhooks. The platform lets any caller set
     # one, and the server then POSTs to that URL from inside the cluster
@@ -197,6 +229,7 @@ async def _limited_scope_threads(ctx: Any, value: Any) -> Any:
         raise _ia._http_exception(_ia.ManagedAuthError(422, "Run webhooks are not supported."))
     if ctx.action == "create_run":
         _clamp_recursion_limit(value)
+        _strip_caller_state(value)
     result = await _ORIGINAL_SCOPE_THREADS(ctx, value)
     if ctx.action == "create_run" and _is_limited_user(ctx.user):
         key = _ia._thread_owner_key(ctx.user)
