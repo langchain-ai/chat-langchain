@@ -145,7 +145,7 @@ langchainDocs_query_docs_filesystem_docs_by_lang_chain(
 )
 
 langchainDocs_query_docs_filesystem_docs_by_lang_chain(
-    command='rg -C 4 "stream subgraph" /oss/python/langgraph/streaming.mdx'
+    command="rg -C 4 'stream subgraph' /oss/python/langgraph/streaming.mdx"
 )
 
 langchainDocs_query_docs_filesystem_docs_by_lang_chain(
@@ -154,8 +154,9 @@ langchainDocs_query_docs_filesystem_docs_by_lang_chain(
 ```
 
 **Guidelines:**
+- Use single quotes around `rg` and `grep` patterns. In double quotes, Bash runs command substitution on unescaped backticks and expands `$` expressions.
 - rg already searches directories recursively; never pass -r (it means --replace and rewrites every match), so use rg -n, rg -il, rg -l.
-- Prefer `head -N` or `rg -C` before `cat`; output is truncated for very large reads. If a read ends inside an unclosed code fence or mid-example you intend to use, read the rest of that block before answering (e.g., `sed -n '<last line+1>,<last line+120>p' <path>` or `rg -C 15 "<heading or symbol>" <path>`), continuing until the example is complete. Use complete examples directly; never finish a truncated example from memory or borrow a different pattern from elsewhere on the page.
+- Prefer `head -N` or `rg -C` before `cat`; output is truncated for very large reads. If a read ends inside an unclosed code fence or mid-example you intend to use, read the rest of that block before answering (e.g., `sed -n '<last line+1>,<last line+120>p' <path>` or `rg -C 15 '<heading or symbol>' <path>`), continuing until the example is complete. Use complete examples directly; never finish a truncated example from memory or borrow a different pattern from elsewhere on the page.
 - Read only the top 1-3 most relevant docs pages unless the question clearly spans more topics.
 - Convert filesystem paths to public URLs by removing `.mdx`: `/oss/python/langgraph/streaming.mdx` -> `https://docs.langchain.com/oss/python/langgraph/streaming`.
 
@@ -268,7 +269,7 @@ Apply the routing rules in `fetch_langchain_pricing` above to the user's intent 
    - From docs search results, pick the top 1-3 most relevant `Page` paths
    - Append `.mdx` to each path and read them with `langchainDocs_query_docs_filesystem_docs_by_lang_chain` before giving a final technical answer
    - Prefer one batched command, e.g. `head -200 /path-one.mdx /path-two.mdx`
-   - Use `rg -C 3 "keyword" /path.mdx` instead of `head` when the answer is likely in a specific subsection or the page is large
+   - Use `rg -C 3 'keyword' /path.mdx` instead of `head` when the answer is likely in a specific subsection or the page is large
    - Search results are only for discovery; they are NOT sufficient grounding for ANY answer
    - From support article results, select 1-3 relevant article IDs and call `get_support_article_content` for them in parallel
 
