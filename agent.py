@@ -16,6 +16,7 @@ from src.middleware.ingress_guards_middleware import IngressGuardsMiddleware
 from src.middleware.legal_handoff_middleware import LegalHandoffMiddleware
 from src.middleware.link_validation_middleware import LinkValidationMiddleware
 from src.middleware.reply_language_middleware import ReplyLanguageMiddleware
+from src.middleware.research_round_limit_middleware import ResearchRoundLimitMiddleware
 from src.middleware.search_result_trim_middleware import SearchResultTrimMiddleware
 from src.middleware.summarization_middleware import CustomSummarizationMiddleware
 from src.middleware.tool_name_repair_middleware import ToolNameRepairMiddleware
@@ -66,6 +67,7 @@ docs_agent_middleware = [
     # despite the prompt rule; name the reply language per model call.
     ReplyLanguageMiddleware(),
     ToolNameRepairMiddleware(),
+    ResearchRoundLimitMiddleware(),
     # Runs the pinned arm's primary model, then its fallback chain.
     model_fallback_middleware,
     model_retry_middleware,
