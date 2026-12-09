@@ -128,6 +128,36 @@ def test_non_timeout_service_errors_use_full_retry_budget(tool_name, max_attempt
         ("echo $(rg -rn copy /docs)", "echo $(rg -rn copy /docs)"),
         ("rg -rn copy /docs > output", "rg -rn copy /docs > output"),
         ("echo 'rg -rn copy /docs'", "echo 'rg -rn copy /docs'"),
+        (
+            'rg -rn "`TodoListMiddleware`" /docs | head -20',
+            r'rg -n "\`TodoListMiddleware\`" /docs | head -20',
+        ),
+        ("rg '`TodoListMiddleware`' /docs", "rg '`TodoListMiddleware`' /docs"),
+        (
+            'echo `identifier`; rg "`TodoListMiddleware`" /docs',
+            'echo `identifier`; rg "`TodoListMiddleware`" /docs',
+        ),
+        (
+            r'rg -g "*.mdx" -e "use \"\`TodoListMiddleware`\"" "/docs/`file`"',
+            r'rg -g "*.mdx" -e "use \"\`TodoListMiddleware\`\"" "/docs/`file`"',
+        ),
+        (
+            'rg --regexp="`TodoListMiddleware`" /docs; rg -- "`prompt`" /docs',
+            r'rg --regexp="\`TodoListMiddleware\`" /docs; rg -- "\`prompt\`" /docs',
+        ),
+        (
+            'rg -r "`replacement`" "`TodoListMiddleware`" /docs',
+            r'rg -r "`replacement`" "\`TodoListMiddleware\`" /docs',
+        ),
+        (
+            'rg "`path`" -e "`TodoListMiddleware`"',
+            r'rg "`path`" -e "\`TodoListMiddleware\`"',
+        ),
+        (
+            'rg "`TodoListMiddleware`" /docs > output',
+            'rg "`TodoListMiddleware`" /docs > output',
+        ),
+        ('rg "`TodoListMiddleware`$" /docs', 'rg "`TodoListMiddleware`$" /docs'),
         ("rg copy -rn /docs", "rg copy -rn /docs"),
     ],
 )
@@ -150,25 +180,29 @@ def test_docs_command_normalization(command, expected, tool_name):
 
 
 @pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep is not installed")
-def test_normalized_filesystem_search_returns_original_matches(tmp_path):
+@pytest.mark.parametrize(
+    "pattern", ['"`TodoListMiddleware`"', "'`TodoListMiddleware`'"]
+)
+def test_normalized_filesystem_search_returns_original_matches(tmp_path, pattern):
     page = tmp_path / "models.mdx"
-    page.write_text("Copy a model with model.model_copy(update={}).\n")
+    page.write_text("Tools section\nUse `TodoListMiddleware` to track tasks.\n")
     request = request_for(
-        FILESYSTEM, {"command": f"rg -rn model_copy {shlex.quote(str(page))}"}
+        FILESYSTEM, {"command": f"rg -rn {pattern} {shlex.quote(str(page))}"}
     )
 
     async def handler(received):
         output = subprocess.run(
-            shlex.split(received.tool_call["args"]["command"]),
+            ["bash", "-c", received.tool_call["args"]["command"]],
             check=True,
             capture_output=True,
             text=True,
-        ).stdout
-        return ToolMessage(content=output, tool_call_id="docs-call")
+        )
+        assert output.stderr == ""
+        return ToolMessage(content=output.stdout, tool_call_id="docs-call")
 
     result = asyncio.run(ToolRetryMiddleware().awrap_tool_call(request, handler))
 
-    assert result.content == "1:Copy a model with model.model_copy(update={}).\n"
+    assert result.content == "2:Use `TodoListMiddleware` to track tasks.\n"
 
 
 @pytest.mark.parametrize("tool_name", [FILESYSTEM, SEARCH])
