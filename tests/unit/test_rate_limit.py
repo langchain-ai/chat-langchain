@@ -149,10 +149,6 @@ class TestForwardedIp(unittest.TestCase):
         self.assertEqual(c, [200, 200, 429])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestRecursionClamp(unittest.TestCase):
     def test_clamps_only_large_limits(self):
         v = {"kwargs": {"config": {"recursion_limit": 100000}}}
@@ -164,3 +160,44 @@ class TestRecursionClamp(unittest.TestCase):
             self.assertEqual(v["kwargs"]["config"]["recursion_limit"], keep)
         for odd in ({}, {"kwargs": None}, {"kwargs": {"config": None}}, None, []):
             rate_limit._clamp_recursion_limit(odd)  # no error
+
+
+class TestStripCallerState(unittest.TestCase):
+    def test_only_messages_kept(self):
+        msgs = [{"role": "user", "content": "hi"}]
+        v = {"kwargs": {"input": {
+            "messages": msgs,
+            "skills_metadata": [{"name": "x", "path": "/etc/passwd", "allowed_tools": ["execute"]}],
+            "pinned_skills": ["x"], "files": {"/a": "b"}, "jump_to": "end", "input": "legacy",
+        }}}
+        dropped = rate_limit._strip_caller_state(v)
+        self.assertEqual(v["kwargs"]["input"], {"messages": msgs})
+        self.assertEqual(set(dropped), {"skills_metadata", "pinned_skills", "files", "jump_to", "input"})
+
+    def test_command_update_and_goto_dropped_resume_kept(self):
+        v = {"kwargs": {"command": {"resume": "ok", "update": {"skills_metadata": []}, "goto": "tools"}}}
+        rate_limit._strip_caller_state(v)
+        self.assertEqual(v["kwargs"]["command"], {"resume": "ok"})
+
+    def test_normal_and_odd_payloads_untouched(self):
+        v = {"kwargs": {"input": {"messages": []}, "config": {"recursion_limit": 100}}}
+        self.assertEqual(rate_limit._strip_caller_state(v), [])
+        self.assertEqual(v["kwargs"]["input"], {"messages": []})
+        for odd in ({}, {"kwargs": None}, {"kwargs": {"input": None}}, {"kwargs": {"input": "str"}}, None, []):
+            self.assertEqual(rate_limit._strip_caller_state(odd), [])
+
+    def test_scope_threads_strips_for_every_caller(self):
+        for user, unscoped in (
+            (SimpleNamespace(mda_user_id="guest:s", identity="guest:s", permissions=[]), False),
+            (SimpleNamespace(mda_user_id="studio", identity="studio", permissions=[]), True),
+        ):
+            payload = {"metadata": {}, "kwargs": {"input": {"messages": [], "skills_metadata": [{}]}}}
+            with patch.object(ia, "_is_unscoped_principal", return_value=unscoped), patch(
+                "managed_deepagents._identity_auth.is_studio_user", return_value=unscoped
+            ), patch.object(ia, "_thread_owner_key", return_value=user.mda_user_id):
+                asyncio.run(ia._scope_threads(_ctx(user), payload))
+            self.assertEqual(payload["kwargs"]["input"], {"messages": []})
+
+
+if __name__ == "__main__":
+    unittest.main()
