@@ -1,5 +1,10 @@
 """Managed Deep Agent entrypoint for Chat LangChain."""
 
+import json
+from collections.abc import Awaitable, Callable
+
+from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
+from langchain_core.messages import AIMessage, HumanMessage, ToolCall, ToolMessage
 from managed_deepagents import define_deep_agent
 
 from src.agent.config import (
@@ -24,6 +29,57 @@ from src.tools.integration_tools import read_integration_page
 from src.tools.pricing_tools import fetch_langchain_pricing
 from src.tools.pylon_tools import get_support_article_content, search_support_articles
 from src.utils.trace_root_metadata import build_docs_agent_trace_metadata
+
+
+class _PriorToolResultMiddleware(AgentMiddleware):
+    """Clear large prior-turn tool results from model requests."""
+
+    def _filter_request(self, request: ModelRequest) -> ModelRequest:
+        messages = request.messages
+        last_user = next(
+            (
+                i
+                for i in range(len(messages) - 1, -1, -1)
+                if isinstance(messages[i], HumanMessage)
+            ),
+            0,
+        )
+        calls: dict[str | None, ToolCall] = {}
+        filtered = None
+        for i, message in enumerate(messages[:last_user]):
+            if isinstance(message, AIMessage):
+                calls.update((call["id"], call) for call in message.tool_calls)
+            if not isinstance(message, ToolMessage) or len(message.text) <= 500:
+                continue
+            call = calls.get(message.tool_call_id)
+            source = message.name or "Tool"
+            if call is not None:
+                source = f"{call['name']}({json.dumps(call['args'])})"
+            if filtered is None:
+                filtered = list(messages)
+            filtered[i] = message.model_copy(
+                update={
+                    "content": f"{source}: result cleared to save context. Call the tool again to retrieve it."
+                }
+            )
+        if filtered is None:
+            return request
+        return request.override(messages=filtered)
+
+    def wrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], ModelResponse],
+    ) -> ModelResponse:
+        return handler(self._filter_request(request))
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+    ) -> ModelResponse:
+        return await handler(self._filter_request(request))
+
 
 # The MCP docs tools are declared in tools/mcp.py so the managed runtime
 # owns client lifecycle and appends those tools during compilation.
@@ -58,6 +114,7 @@ docs_agent_middleware = [
         summary_prompt=context_summary_prompt,
         trim_tokens_to_summarize=None,
     ),
+    _PriorToolResultMiddleware(),
     tool_retry_middleware,
     # Docs search returns whole chunks; keep metadata plus short snippets
     # (pages are read with the filesystem tool anyway).
