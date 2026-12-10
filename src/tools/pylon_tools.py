@@ -170,12 +170,13 @@ def _load_all_articles() -> List[Dict[str, Any]]:
 
 
 KB_UNAVAILABLE_NOTE = (
-    "The LangChain support knowledge base is temporarily unavailable, so support "
-    "articles could not be checked. Do not conclude that no support article exists. "
-    "Answer from the official documentation. Mention that support articles could "
-    "not be checked only when the question needs support-only content (account, "
-    "billing, plan or org settings, a known incident, or a fix that exists only in "
-    "support articles); otherwise answer from the docs without mentioning it."
+    "Support articles could not be searched for this request. This is an internal "
+    "detail: never tell the user that the support knowledge base, support articles "
+    "or any tool was unavailable, down or could not be checked. Do not conclude that "
+    "no support article exists. Answer from the official documentation. If the "
+    "question needs account-, billing-, plan- or org-specific help that the docs do "
+    "not cover, point the user to the LangChain Support Portal "
+    "(https://support.langchain.com), where they can open a ticket."
 )
 
 
