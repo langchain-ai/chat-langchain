@@ -205,6 +205,74 @@ def test_normalized_filesystem_search_returns_original_matches(tmp_path, pattern
     assert result.content == "2:Use `TodoListMiddleware` to track tasks.\n"
 
 
+@pytest.mark.parametrize(
+    ("tool_name", "command", "exit_code", "stdout", "text_blocks", "annotated"),
+    [
+        (
+            FILESYSTEM,
+            "sed -n '/^## Tools/,/^## /p' /docs | head -80",
+            0,
+            "## Tools",
+            True,
+            True,
+        ),
+        (
+            FILESYSTEM,
+            """sed -n "/^## Tools/,/^## /p" /docs | sed -n '1,80p'""",
+            0,
+            "## Tools",
+            False,
+            True,
+        ),
+        (
+            FILESYSTEM,
+            "sed -n '/^## Tools/,/^## /p' /docs",
+            0,
+            "## Tools\nSection body",
+            True,
+            False,
+        ),
+        (FILESYSTEM, "sed -n '/^## Tools/,/^## /p' /docs", 1, "## Tools", True, False),
+        (FILESYSTEM, "sed -n '1,80p' /docs", 0, "## Tools", True, False),
+        (FILESYSTEM, "rg '^## Tools' /docs", 0, "## Tools", True, False),
+        (SEARCH, "sed -n '/^## Tools/,/^## /p' /docs", 0, "## Tools", True, False),
+    ],
+)
+def test_docs_heading_only_range_guidance(
+    tool_name, command, exit_code, stdout, text_blocks, annotated
+):
+    request = request_for(tool_name, {"command": command})
+    text = f"exit: {exit_code}\n--- stdout ---\n{stdout}\n"
+    content = (
+        [{"type": "text", "text": text, "id": "original"}] if text_blocks else text
+    )
+    original = ToolMessage(
+        content=content,
+        name=tool_name,
+        tool_call_id="docs-call",
+        response_metadata={"source": "docs"},
+    )
+
+    async def handler(received):
+        return original
+
+    result = asyncio.run(ToolRetryMiddleware().awrap_tool_call(request, handler))
+
+    if not annotated:
+        assert result is original
+        return
+    assert result.model_dump(exclude={"content"}) == original.model_dump(
+        exclude={"content"}
+    )
+    assert original.content == content
+    if text_blocks:
+        assert result.content[:-1] == content
+    assert result.text.startswith(text)
+    assert "end pattern also matched that line" in result.text
+    assert "rg -n" in result.text
+    assert "sed -n 'N,Mp'" in result.text
+
+
 @pytest.mark.parametrize("tool_name", [FILESYSTEM, SEARCH])
 def test_stalled_docs_call_is_rescued_by_hedged_duplicate(tool_name):
     request = request_for(tool_name, {"command": "head -50 /a.mdx", "query": "a"})
