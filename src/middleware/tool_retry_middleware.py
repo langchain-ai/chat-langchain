@@ -35,9 +35,111 @@ RETRYABLE_ERROR_MARKERS = (
 )
 
 
+RG_VALUE_OPTIONS = {
+    "-A",
+    "-B",
+    "-C",
+    "-e",
+    "-f",
+    "-g",
+    "-t",
+    "-T",
+    "-m",
+    "--after-context",
+    "--before-context",
+    "--context",
+    "--regexp",
+    "--file",
+    "--glob",
+    "--iglob",
+    "--type",
+    "--type-not",
+    "--max-count",
+    "--encoding",
+}
+SHELL_WORD_PART = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|`""")
+RG_PATTERN_OPTIONS = {"-e", "--regexp"}
+RG_PATTERN_SOURCE_OPTIONS = RG_PATTERN_OPTIONS | {"-f", "--file"}
+
+
+def _rg_pattern_indices(words: list[str]) -> list[int]:
+    """Identify explicit patterns or the first positional pattern in a supported rg call."""
+    patterns = []
+    positional = None
+    explicit_source = False
+    options = True
+    index = 1
+    while index < len(words):
+        word = words[index]
+        if options and word == "--":
+            options = False
+        elif options and word.startswith("-") and word != "-":
+            option, equals, _ = word.partition("=")
+            if option in RG_VALUE_OPTIONS or option in {"-r", "--replace"}:
+                if not equals:
+                    index += 1
+                    if index >= len(words):
+                        return []
+                if option in RG_PATTERN_OPTIONS:
+                    patterns.append(index)
+                explicit_source |= option in RG_PATTERN_SOURCE_OPTIONS
+            elif word.startswith(("-e", "-f")) and not word.startswith("--"):
+                if word.startswith("-e"):
+                    patterns.append(index)
+                explicit_source = True
+            elif not re.fullmatch(r"-[nilsSFvcwoxqHuLN]+", word):
+                return []
+        elif positional is None:
+            positional = index
+        index += 1
+    if not explicit_source and positional is not None:
+        patterns.append(positional)
+    return patterns
+
+
+def _escape_pattern_backticks(token: str) -> str:
+    """Escape unescaped backticks within double-quoted shell word parts."""
+    return SHELL_WORD_PART.sub(
+        lambda part: (
+            re.sub(r"(\\.)|`", lambda match: match[1] or r"\`", part[0])
+            if part[0].startswith('"')
+            else part[0]
+        ),
+        token,
+    )
+
+
+def _rg_recursion_indices(segment: list[re.Match[str]], words: list[str]) -> list[int]:
+    """Identify grep-style recursion flags that can safely be dropped."""
+    if any(word == "-r" or word.split("=", 1)[0] == "--replace" for word in words):
+        return []
+    pending = []
+    index = 1
+    while index < len(words):
+        word = words[index]
+        if word == "--" or not word.startswith("-") or word == "-":
+            break
+        if re.fullmatch(r"-[nilr]+", word) and word.count("r") == 1 and len(word) > 2:
+            token = segment[index]
+            if token.group() == word:
+                pending.append(index)
+        elif re.fullmatch(r"-[nil]+", word):
+            pass
+        elif word in RG_VALUE_OPTIONS:
+            index += 1
+            if index >= len(words):
+                pending = []
+                break
+        else:
+            pending = []
+            break
+        index += 1
+    return pending
+
+
 def _normalize_docs_command(command: str) -> str:
-    """Repair unambiguous grep-style recursion clusters without rebuilding shell text."""
-    if any(char in command for char in "\n\r$`"):
+    """Repair recognized ripgrep patterns and recursion flags without rebuilding shell text."""
+    if any(char in command for char in "\n\r$"):
         return command
     token_pattern = re.compile(
         r"""(?:[^\s'"\\|;&<>()#]+|\\[^\n]|'[^']*'|"(?:\\.|[^"\\])*")+|&&|\|\||[|;]"""
@@ -48,10 +150,15 @@ def _normalize_docs_command(command: str) -> str:
         if command[end : token.start()].strip():
             return command
         end = token.end()
-    if command[end:].strip():
+    if command[end:].strip() or any(
+        part[0] == "`"
+        for token in tokens
+        for part in SHELL_WORD_PART.finditer(token[0])
+    ):
         return command
 
     replacements = []
+    backtick_replacements = 0
     segments: list[list[re.Match[str]]] = [[]]
     for token in tokens:
         if token.group() in {"|", ";", "&&", "||"}:
@@ -65,56 +172,21 @@ def _normalize_docs_command(command: str) -> str:
             words = [shlex.split(token.group())[0] for token in segment]
         except (ValueError, IndexError):
             return command
-        if any(word == "-r" or word.split("=", 1)[0] == "--replace" for word in words):
-            continue
-        pending = []
-        index = 1
-        while index < len(words):
-            word = words[index]
-            if word == "--" or not word.startswith("-") or word == "-":
-                break
-            if (
-                re.fullmatch(r"-[nilr]+", word)
-                and word.count("r") == 1
-                and len(word) > 2
-            ):
-                token = segment[index]
-                if token.group() == word:
-                    pending.append((token.start(), token.end(), word.replace("r", "")))
-            elif re.fullmatch(r"-[nil]+", word):
-                pass
-            elif word in {
-                "-A",
-                "-B",
-                "-C",
-                "-e",
-                "-f",
-                "-g",
-                "-t",
-                "-T",
-                "-m",
-                "--after-context",
-                "--before-context",
-                "--context",
-                "--regexp",
-                "--file",
-                "--glob",
-                "--iglob",
-                "--type",
-                "--type-not",
-                "--max-count",
-                "--encoding",
-            }:
-                index += 1
-                if index >= len(words):
-                    pending = []
-                    break
-            else:
-                pending = []
-                break
-            index += 1
-        replacements.extend(pending)
-    for start, end, replacement in reversed(replacements):
+        for index in _rg_recursion_indices(segment, words):
+            token = segment[index]
+            words[index] = words[index].replace("r", "")
+            replacements.append((token.start(), token.end(), words[index]))
+        for index in _rg_pattern_indices(words):
+            token = segment[index]
+            escaped = _escape_pattern_backticks(token[0])
+            if escaped != token[0]:
+                replacements.append((token.start(), token.end(), escaped))
+                backtick_replacements += 1
+    if len(replacements) > backtick_replacements:
+        logger.info("Normalized docs filesystem rg recursion flags")
+    if backtick_replacements:
+        logger.info("Escaped backticks in docs filesystem command")
+    for start, end, replacement in sorted(replacements, reverse=True):
         command = command[:start] + replacement + command[end:]
     return command
 
@@ -346,7 +418,6 @@ class ToolRetryMiddleware(AgentMiddleware[AgentState]):
             if isinstance(command, str):
                 normalized = _normalize_docs_command(command)
                 if normalized != command:
-                    logger.info("Normalized docs filesystem rg recursion flags")
                     request = request.override(
                         tool_call={
                             **request.tool_call,
