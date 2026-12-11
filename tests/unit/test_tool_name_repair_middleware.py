@@ -7,11 +7,14 @@ from types import SimpleNamespace
 
 import pytest
 from langchain.agents import create_agent
+from langchain.agents.middleware import SummarizationMiddleware
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import StructuredTool
+from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import Field
 
+from src.middleware.research_round_limit_middleware import ResearchRoundLimitMiddleware
 from src.middleware.tool_name_repair_middleware import ToolNameRepairMiddleware
 
 DOCS = "langchainDocs_query_docs_filesystem_docs_by_lang_chain"
@@ -170,3 +173,59 @@ def test_repair_precedes_model_fallback():
     assert names.index("ToolNameRepairMiddleware") < names.index(
         "model_fallback_middleware"
     )
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_research_limit_survives_summary_and_resets_next_turn(asynchronous):
+    queries = []
+
+    def read(query: str) -> str:
+        queries.append(query)
+        return "LangGraph documentation"
+
+    batch = call(DOCS, 0)
+    batch.tool_calls.extend(call(DOCS, 1).tool_calls)
+    over_budget = call(DOCS, 4, {"query": "extra"})
+    over_budget.content = "Grounded answer"
+    model = RecordingModel(
+        responses=[
+            batch,
+            call(DOCS, 2),
+            call(DOCS, 3),
+            over_budget,
+            call(DOCS, 5, {"query": "next turn"}),
+            AIMessage(content="Follow-up answer"),
+        ]
+    )
+    summary_model = RecordingModel(responses=[AIMessage(content="Research so far")])
+    graph = create_agent(
+        model=model,
+        tools=[StructuredTool.from_function(read, name=DOCS, description="Read docs")],
+        middleware=[
+            SummarizationMiddleware(
+                model=summary_model, trigger=("messages", 4), keep=("messages", 2)
+            ),
+            ToolNameRepairMiddleware(),
+            ResearchRoundLimitMiddleware(),
+        ],
+        checkpointer=InMemorySaver(),
+    )
+    config = {"configurable": {"thread_id": "docs"}}
+
+    async def run_async():
+        first = await graph.ainvoke({"messages": [HumanMessage("Find docs")]}, config)
+        second = await graph.ainvoke({"messages": [HumanMessage("Follow up")]}, config)
+        return first, second
+
+    if asynchronous:
+        first, second = asyncio.run(run_async())
+    else:
+        first = graph.invoke({"messages": [HumanMessage("Find docs")]}, config)
+        second = graph.invoke({"messages": [HumanMessage("Follow up")]}, config)
+
+    assert queries == ["langgraph"] * 4 + ["next turn"]
+    assert any("Research so far" in message.text for message in first["messages"])
+    assert first["messages"][-1].text == "Grounded answer"
+    assert not first["messages"][-1].tool_calls
+    assert second["messages"][-1].text == "Follow-up answer"
+    assert len(model.tool_bindings) == 5
