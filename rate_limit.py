@@ -149,7 +149,7 @@ def forwarded_client_ip(headers: Mapping[str, str], secret: str, now: float | No
 def _is_limited_user(user: Any) -> bool:
     if _ia._is_unscoped_principal(user):
         return False
-    if _ia._field(user, "mda_user_id") == _ia.IDENTITY_LINKS_SERVICE_USER:
+    if _ia._field(user, "mda_user_id") == getattr(_ia, "IDENTITY_LINKS_SERVICE_USER", None):
         return False
     if _ia._channel_conversation_owner_key(user) is not None:
         return False

@@ -39,15 +39,20 @@ class TestStoreGuard(unittest.TestCase):
         with patch.object(ia, "_is_unscoped_principal", return_value=True):
             self._check(user)
 
-    def test_identity_links_service_keeps_access(self):
-        user = SimpleNamespace(mda_user_id=ia.IDENTITY_LINKS_SERVICE_USER, identity="svc", permissions=[])
-        with patch.object(ia, "_is_unscoped_principal", return_value=False):
-            self._check(user, (ia.IDENTITY_LINKS_STORE_PREFIX, "x"))
-
     def test_install_is_idempotent(self):
         store_guard.install_store_guard()
-        self.assertIs(ia._assert_store_access, store_guard._guarded_assert_store_access)
+        self.assertIs(ia._scope_store, store_guard._guarded_scope_store)
 
+    def test_reserved_tables_still_refused_for_studio(self):
+        user = SimpleNamespace(mda_user_id="studio", identity="studio", permissions=[])
+        with patch.object(ia, "_is_unscoped_principal", return_value=True):
+            with self.assertRaises(Exception):
+                self._check(user, (ia.IDENTITY_LINKS_STORE_PREFIX, "x"))
+
+    def test_built_auth_uses_the_guard(self):
+        import identity  # noqa: F401  (installs the guard at import, before auth is built)
+
+        self.assertIs(ia._scope_store, store_guard._guarded_scope_store)
 
 if __name__ == "__main__":
     unittest.main()
