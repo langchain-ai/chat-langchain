@@ -1,5 +1,12 @@
 """Tests for summarization middleware retry/fallback wiring."""
 
+import asyncio
+
+import pytest
+from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.runnables import RunnableLambda
+
 from src.agent import config
 from src.middleware.summarization_middleware import CustomSummarizationMiddleware
 from src.prompts.context_summary_prompt import context_summary_prompt
@@ -87,3 +94,64 @@ def test_entrypoint_primary_has_effective_limits():
 
     result = asyncio.run(chain(request, handler))
     assert result.model_response.result[-1].content == "Answer"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_summary_compacts_tool_results_without_changing_history(
+    asynchronous, monkeypatch
+):
+    tool_name = "langchainDocs_query_docs_filesystem_docs_by_lang_chain"
+    command = "cat /docs/tracing.md"
+    excerpt = "Documentation " * 20
+    long_result = (excerpt + "omitted " * 1250)[:10_000]
+    messages = [
+        HumanMessage(content="First request"),
+        HumanMessage(content="Follow-up question"),
+        AIMessage(
+            content="I'll look up the documentation.",
+            tool_calls=[
+                {"id": "short", "name": "search", "args": {"query": "other"}},
+                {
+                    "id": "long",
+                    "name": tool_name,
+                    "args": {"command": command, "path": "/" + "p" * 1000},
+                },
+            ],
+        ),
+        ToolMessage(content=long_result, name=tool_name, tool_call_id="long"),
+        ToolMessage(content="Short result", name="search", tool_call_id="short"),
+    ]
+    originals = [message.model_copy(deep=True) for message in messages]
+    prompts = []
+
+    def summarize(prompt):
+        prompts.append(prompt)
+        return AIMessage(content="Product summary")
+
+    middleware = CustomSummarizationMiddleware(
+        model=FakeMessagesListChatModel(responses=[]),
+        summary_model=RunnableLambda(summarize),
+        summary_prompt="{messages}",
+        trim_tokens_to_summarize=None,
+    )
+    monkeypatch.setattr(
+        middleware, "_trim_messages_for_summary", lambda items: items[1:]
+    )
+
+    result = (
+        asyncio.run(middleware._acreate_summary(messages))
+        if asynchronous
+        else middleware._create_summary(messages)
+    )
+
+    assert result == "Product summary"
+    (prompt,) = prompts
+    assert prompt.startswith("Human: First request\nHuman: Follow-up question\n")
+    assert "AI: I'll look up the documentation." in prompt
+    marker = "[tool result truncated for summary; re-fetch if needed] "
+    stub = prompt.split("Tool: " + marker, 1)[1].split("\nTool: Short result", 1)[0]
+    assert len(marker + stub) <= 500
+    assert stub.startswith(f"{tool_name} command={command} path=/")
+    assert stub.endswith("\n" + long_result[:300])
+    assert prompt.endswith("Tool: Short result")
+    assert messages == originals
