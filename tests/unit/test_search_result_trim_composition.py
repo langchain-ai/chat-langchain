@@ -139,6 +139,10 @@ def test_guardrails_omit_harness_tools_from_model_binding(concurrent):
         return "Documentation"
 
     names = ["langchainDocs_search_docs_by_lang_chain", "read_integration_page"]
+
+    def blocked_tool() -> str:
+        pytest.fail("An unavailable tool executed")
+
     model = RecordingModel(
         responses=[
             AIMessage(
@@ -148,7 +152,8 @@ def test_guardrails_omit_harness_tools_from_model_binding(concurrent):
                         "name": "langgraphDocs_search_docs_by_lang_chain",
                         "args": {},
                         "id": "docs-1",
-                    }
+                    },
+                    {"name": "start_async_task", "args": {}, "id": "blocked-1"},
                 ],
             ),
             AIMessage(content="Done"),
@@ -163,6 +168,11 @@ def test_guardrails_omit_harness_tools_from_model_binding(concurrent):
         tools=[
             StructuredTool.from_function(docs, name=name, description=name)
             for name in names
+        ]
+        + [
+            StructuredTool.from_function(
+                blocked_tool, name="start_async_task", description="Start a task"
+            )
         ],
         middleware=[guardrails, ToolNameRepairMiddleware()],
         backend=StateBackend(),
@@ -170,19 +180,16 @@ def test_guardrails_omit_harness_tools_from_model_binding(concurrent):
     inputs = {"messages": [{"role": "user", "content": "Find docs"}]}
     state = asyncio.run(graph.ainvoke(inputs))
     assert state["messages"][-1].content == "Done"
-    result = next(
-        message for message in state["messages"] if isinstance(message, ToolMessage)
-    )
-    assert result.content == "Documentation"
-    assert result.name == names[0]
-    assert {*names, "read_file"} <= set(model.bound_tool_names)
-    assert not set(model.bound_tool_names) & {
-        "ls",
-        "write_file",
-        "edit_file",
-        "glob",
-        "grep",
-        "execute",
-        "delete",
-        "task",
+    results = {
+        message.tool_call_id: message
+        for message in state["messages"]
+        if isinstance(message, ToolMessage)
     }
+    assert results["docs-1"].content == "Documentation"
+    assert results["docs-1"].name == names[0]
+    assert results["blocked-1"].status == "error"
+    assert (
+        results["blocked-1"].content
+        == "Error: the start_async_task tool is not available."
+    )
+    assert set(model.bound_tool_names) == {*names, "read_file"}

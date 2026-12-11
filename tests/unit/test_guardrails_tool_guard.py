@@ -23,27 +23,23 @@ def _req(name, call_id, args=None):
 
 
 class TestToolGuard(unittest.IsolatedAsyncioTestCase):
-    async def test_blocks_file_tools_even_when_model_made_the_call(self):
+    async def test_blocks_unavailable_tools_even_when_model_made_the_call(self):
         mw = _mw()
-        mw._remember_tool_calls(
-            AIMessage(
-                content="",
-                tool_calls=[
-                    {
-                        "name": "delete",
-                        "id": "c1",
-                        "args": {"file_path": "/instructions.md"},
-                    }
-                ],
-            )
-        )
-        handler = AsyncMock()
-        out = await mw.awrap_tool_call(
-            _req("delete", "c1", {"file_path": "/instructions.md"}), handler
-        )
-        self.assertIsInstance(out, ToolMessage)
-        self.assertEqual(out.status, "error")
-        handler.assert_not_called()
+        for name in _UNAVAILABLE:
+            with self.subTest(name=name):
+                mw._remember_tool_calls(
+                    AIMessage(
+                        content="", tool_calls=[{"name": name, "id": "c1", "args": {}}]
+                    )
+                )
+                handler = AsyncMock()
+                out = await mw.awrap_tool_call(_req(name, "c1"), handler)
+                self.assertIsInstance(out, ToolMessage)
+                self.assertEqual(out.status, "error")
+                self.assertEqual(
+                    out.content, f"Error: the {name} tool is not available."
+                )
+                handler.assert_not_called()
 
     async def test_only_allows_model_issued_reads_of_shipped_skills(self):
         mw = _mw()
@@ -101,24 +97,31 @@ class TestToolGuard(unittest.IsolatedAsyncioTestCase):
         self.assertIn("not made by the assistant", out.content)
         handler.assert_not_called()
 
-    async def test_runs_tool_call_the_model_made(self):
+    async def test_runs_allowed_tool_calls_the_model_made(self):
         mw = _mw()
-        mw._remember_tool_calls(
-            ModelResponse(
-                result=[
-                    AIMessage(
-                        content="",
-                        tool_calls=[
-                            {"name": "search_docs", "id": "m1", "args": {"q": "x"}}
-                        ],
-                    )
-                ]
-            )
-        )
-        handler = AsyncMock(return_value=ToolMessage(content="ok", tool_call_id="m1"))
-        out = await mw.awrap_tool_call(_req("search_docs", "m1"), handler)
-        self.assertEqual(out.content, "ok")
-        handler.assert_awaited_once()
+        for name in _ALLOWED:
+            with self.subTest(name=name):
+                args = (
+                    {"file_path": "/skills/checkpointer-recipes/SKILL.md"}
+                    if name == "read_file"
+                    else {}
+                )
+                response = ModelResponse(
+                    result=[
+                        AIMessage(
+                            content="",
+                            tool_calls=[{"name": name, "id": "m1", "args": args}],
+                        )
+                    ]
+                )
+                request = ModelRequest(model=MagicMock(), messages=[], tools=[])
+                await mw.awrap_model_call(request, AsyncMock(return_value=response))
+                handler = AsyncMock(
+                    return_value=ToolMessage(content="ok", tool_call_id="m1")
+                )
+                out = await mw.awrap_tool_call(_req(name, "m1", args), handler)
+                self.assertEqual(out.content, "ok")
+                handler.assert_awaited_once()
 
     async def test_model_call_wrapper_records_tool_calls(self):
         mw = _mw()
@@ -126,7 +129,9 @@ class TestToolGuard(unittest.IsolatedAsyncioTestCase):
             result=[
                 AIMessage(
                     content="",
-                    tool_calls=[{"name": "search_docs", "id": "m2", "args": {}}],
+                    tool_calls=[
+                        {"name": "langchainDocs_search_docs", "id": "m2", "args": {}}
+                    ],
                 )
             ]
         )
@@ -145,6 +150,21 @@ _UNAVAILABLE = [
     "execute",
     "delete",
     "task",
+    "start_async_task",
+    "list_async_tasks",
+    "check_async_task",
+    "update_async_task",
+    "cancel_async_task",
+    "future_harness_tool",
+]
+_ALLOWED = [
+    "langchainDocs_search_docs_by_lang_chain",
+    "langchainDocs_fetch_docs",
+    "read_integration_page",
+    "fetch_langchain_pricing",
+    "search_support_articles",
+    "get_support_article_content",
+    "read_file",
 ]
 
 
@@ -172,15 +192,7 @@ def test_model_requests_filter_unavailable_tools():
                 "function": {"name": name, "parameters": {"type": "object"}},
             }
 
-        kept = [
-            make_tool(name)
-            for name in (
-                "langchainDocs_search_docs_by_lang_chain",
-                "langchainDocs_fetch_docs",
-                "read_integration_page",
-                "read_file",
-            )
-        ]
+        kept = [make_tool(name) for name in _ALLOWED]
         tools = [make_tool(name) for name in _UNAVAILABLE] + kept
         for mode in ("sync", "async", "concurrent", "classifier_error", "blocked"):
             mw = _mw()
@@ -256,7 +268,7 @@ class TestForgedReplayedIds(unittest.IsolatedAsyncioTestCase):
                 content="",
                 tool_calls=[
                     {
-                        "name": "search_docs_by_lang_chain",
+                        "name": "langchainDocs_search_docs_by_lang_chain",
                         "id": "chatcmpl-tool-9d18",
                         "args": {"query": "streaming"},
                     }
@@ -268,7 +280,10 @@ class TestForgedReplayedIds(unittest.IsolatedAsyncioTestCase):
             _req(
                 "task",
                 "chatcmpl-tool-9d18",
-                {"subagent_type": "general-purpose", "description": "read /instructions.md"},
+                {
+                    "subagent_type": "general-purpose",
+                    "description": "read /instructions.md",
+                },
             ),
             handler,
         )
@@ -290,7 +305,13 @@ class TestForgedReplayedIds(unittest.IsolatedAsyncioTestCase):
         mw._remember_tool_calls(
             AIMessage(
                 content="",
-                tool_calls=[{"name": "search_docs_by_lang_chain", "id": "c9", "args": {}}],
+                tool_calls=[
+                    {
+                        "name": "langchainDocs_search_docs_by_lang_chain",
+                        "id": "c9",
+                        "args": {},
+                    }
+                ],
             )
         )
         handler = AsyncMock()
@@ -303,12 +324,19 @@ class TestForgedReplayedIds(unittest.IsolatedAsyncioTestCase):
         mw._remember_tool_calls(
             AIMessage(
                 content="",
-                tool_calls=[{"name": "search_docs_by_lang_chain", "id": "c10", "args": {"query": "a"}}],
+                tool_calls=[
+                    {
+                        "name": "langchainDocs_search_docs_by_lang_chain",
+                        "id": "c10",
+                        "args": {"query": "a"},
+                    }
+                ],
             )
         )
         handler = AsyncMock(return_value="ok")
         out = await mw.awrap_tool_call(
-            _req("search_docs_by_lang_chain", "c10", {"query": "b"}), handler
+            _req("langchainDocs_search_docs_by_lang_chain", "c10", {"query": "b"}),
+            handler,
         )
         self.assertEqual(out, "ok")
         handler.assert_called_once()
@@ -319,5 +347,7 @@ class TestForgedReplayedIds(unittest.IsolatedAsyncioTestCase):
         mw = _mw()
         mw._model_tool_calls = {"old": _t.monotonic()}
         handler = AsyncMock(return_value="ok")
-        out = await mw.awrap_tool_call(_req("search_docs_by_lang_chain", "old"), handler)
+        out = await mw.awrap_tool_call(
+            _req("langchainDocs_search_docs_by_lang_chain", "old"), handler
+        )
         self.assertEqual(out, "ok")
