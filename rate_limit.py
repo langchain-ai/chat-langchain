@@ -25,6 +25,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Mapping
 from typing import Any
+from uuid import UUID, uuid5
 
 from managed_deepagents import _identity_auth as _ia
 
@@ -159,6 +160,21 @@ def _is_limited_user(user: Any) -> bool:
 _ORIGINAL_SCOPE_THREADS = _ia._scope_threads
 _INSTALLED = False
 
+_DOCS_GRAPH = "docs-agent"
+# Match Agent Server's graph namespace without importing its runtime.
+# Custom assistant IDs can be retargeted between authorization and run creation.
+_DOCS_ASSISTANT_ID = uuid5(UUID("6ba7b821-9dad-11d1-80b4-00c04fd430c8"), _DOCS_GRAPH)
+
+
+def _targets_docs_lead(value: Any) -> bool:
+    target = _ia._field(value, "assistant_id")
+    if target == _DOCS_GRAPH:
+        return True
+    try:
+        return UUID(str(target)) == _DOCS_ASSISTANT_ID
+    except ValueError:
+        return False
+
 
 def _run_webhook(value: Any) -> Any:
     """The caller-set ``webhook`` on a run-create payload (top level or in ``kwargs``)."""
@@ -228,6 +244,10 @@ async def _limited_scope_threads(ctx: Any, value: Any) -> Any:
     if ctx.action == "create_run" and _run_webhook(value):
         raise _ia._http_exception(_ia.ManagedAuthError(422, "Run webhooks are not supported."))
     if ctx.action == "create_run":
+        if not _ia._is_unscoped_principal(ctx.user) and not _targets_docs_lead(value):
+            raise _ia._http_exception(
+                _ia.ManagedAuthError(403, "Only docs-agent runs are permitted.")
+            )
         _clamp_recursion_limit(value)
         _strip_caller_state(value)
     result = await _ORIGINAL_SCOPE_THREADS(ctx, value)

@@ -4,6 +4,7 @@ import asyncio
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
+from uuid import UUID
 
 from managed_deepagents import _identity_auth as ia
 
@@ -55,8 +56,12 @@ class TestRunLimit(unittest.TestCase):
         rate_limit.install_run_limit()
         rate_limit.RUNS = SlidingWindowLimiter([(2, 60.0)])
 
-    def _run(self, user, action="create_run"):
-        return asyncio.run(ia._scope_threads(_ctx(user, action), {"metadata": {}}))
+    def _run(self, user, action="create_run", *, target="docs-agent"):
+        return asyncio.run(
+            ia._scope_threads(
+                _ctx(user, action), {"metadata": {}, "assistant_id": target}
+            )
+        )
 
     def test_guest_runs_capped(self):
         user = SimpleNamespace(mda_user_id="guest:abc", identity="guest:abc", permissions=[])
@@ -75,8 +80,44 @@ class TestRunLimit(unittest.TestCase):
         user = SimpleNamespace(mda_user_id="studio", identity="studio", permissions=[])
         with patch.object(ia, "_is_unscoped_principal", return_value=True):
             for _ in range(5):
-                self._run(user)
+                self._run(user, target="docs-agent--general-purpose")
 
+    def test_scoped_run_only_accepts_docs_lead(self):
+        user = SimpleNamespace(mda_user_id="guest:abc", identity="guest:abc", permissions=[])
+        lead_id = UUID("0b4582d0-3eba-524e-9604-59665cdfb6bb")
+        subagent_id = UUID("39d88518-ef1b-572c-a986-cdf8f6063ab3")
+        with patch.object(ia, "_is_unscoped_principal", return_value=False):
+            for target in (
+                "docs-agent--general-purpose",
+                subagent_id,
+                str(subagent_id),
+                None,
+            ):
+                with self.subTest(target=target), self.assertRaises(Exception) as cm:
+                    self._run(user, target=target)
+                self.assertEqual(getattr(cm.exception, "status_code", None), 403)
+
+            with self.assertRaises(Exception) as cm:
+                asyncio.run(
+                    ia._scope_threads(
+                        _ctx(user),
+                        {
+                            "assistant_id": subagent_id,
+                            "kwargs": {
+                                "assistant_id": lead_id,
+                                "graph_id": "docs-agent",
+                            },
+                        },
+                    )
+                )
+            self.assertEqual(getattr(cm.exception, "status_code", None), 403)
+
+            rate_limit.RUNS = SlidingWindowLimiter([(3, 60.0)])
+            for target in ("docs-agent", lead_id, str(lead_id)):
+                with self.subTest(target=target):
+                    self.assertEqual(
+                        self._run(user, target=target), {"owner": "guest:abc"}
+                    )
 
     def test_webhook_rejected_for_everyone(self):
         guest = SimpleNamespace(mda_user_id="guest:w", identity="guest:w", permissions=[])
@@ -91,7 +132,7 @@ class TestRunLimit(unittest.TestCase):
                     asyncio.run(ia._scope_threads(_ctx(guest), payload))
                 self.assertEqual(getattr(cm.exception, "status_code", None), 422)
             # no webhook / empty webhook / non-run actions pass
-            asyncio.run(ia._scope_threads(_ctx(guest), {"metadata": {}, "kwargs": {"webhook": None}}))
+            asyncio.run(ia._scope_threads(_ctx(guest), {"metadata": {}, "assistant_id": "docs-agent", "kwargs": {"webhook": None}}))
             asyncio.run(ia._scope_threads(_ctx(guest, "update"), {"metadata": {}, "webhook": "x"}))
         studio = SimpleNamespace(mda_user_id="studio", identity="studio", permissions=[])
         with patch.object(ia, "_is_unscoped_principal", return_value=True):
@@ -191,7 +232,7 @@ class TestStripCallerState(unittest.TestCase):
             (SimpleNamespace(mda_user_id="guest:s", identity="guest:s", permissions=[]), False),
             (SimpleNamespace(mda_user_id="studio", identity="studio", permissions=[]), True),
         ):
-            payload = {"metadata": {}, "kwargs": {"input": {"messages": [], "skills_metadata": [{}]}}}
+            payload = {"metadata": {}, "assistant_id": "docs-agent", "kwargs": {"input": {"messages": [], "skills_metadata": [{}]}}}
             with patch.object(ia, "_is_unscoped_principal", return_value=unscoped), patch(
                 "managed_deepagents._identity_auth.is_studio_user", return_value=unscoped
             ), patch.object(ia, "_thread_owner_key", return_value=user.mda_user_id):

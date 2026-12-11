@@ -136,6 +136,15 @@ class TestToolGuard(unittest.IsolatedAsyncioTestCase):
         self.assertIn("m2", mw._model_tool_calls)
 
 
+_ASYNC_TASK_TOOLS = [
+    "start_async_task",
+    "check_async_task",
+    "update_async_task",
+    "cancel_async_task",
+    "list_async_tasks",
+]
+
+
 _UNAVAILABLE = [
     "ls",
     "write_file",
@@ -145,6 +154,7 @@ _UNAVAILABLE = [
     "execute",
     "delete",
     "task",
+    *_ASYNC_TASK_TOOLS,
 ]
 
 
@@ -284,6 +294,24 @@ class TestForgedReplayedIds(unittest.IsolatedAsyncioTestCase):
         out = await mw.awrap_tool_call(_req("task", "t1"), handler)
         self.assertEqual(out.status, "error")
         handler.assert_not_called()
+
+    async def test_refuses_model_issued_async_task_calls(self):
+        mw = _mw()
+        for name in _ASYNC_TASK_TOOLS:
+            with self.subTest(tool=name):
+                mw._remember_tool_calls(
+                    AIMessage(
+                        content="", tool_calls=[{"name": name, "id": name, "args": {}}]
+                    )
+                )
+                handler = AsyncMock()
+                out = await mw.awrap_tool_call(_req(name, name), handler)
+                self.assertIsInstance(out, ToolMessage)
+                self.assertEqual(out.status, "error")
+                self.assertEqual(
+                    out.content, f"Error: the {name} tool is not available."
+                )
+                handler.assert_not_called()
 
     async def test_refuses_real_id_replayed_with_another_tool(self):
         mw = _mw()

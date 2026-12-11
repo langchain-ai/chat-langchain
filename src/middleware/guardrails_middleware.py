@@ -95,7 +95,21 @@ def _pending_key(messages: list) -> tuple:
 
 
 _UNBOUND_TOOLS = frozenset(
-    {"ls", "write_file", "edit_file", "glob", "grep", "execute", "delete", "task"}
+    {
+        "ls",
+        "write_file",
+        "edit_file",
+        "glob",
+        "grep",
+        "execute",
+        "delete",
+        "task",
+        "start_async_task",
+        "check_async_task",
+        "update_async_task",
+        "cancel_async_task",
+        "list_async_tasks",
+    }
 )
 _SKILL_FILES = (
     "/skills/checkpointer-recipes/SKILL.md",
