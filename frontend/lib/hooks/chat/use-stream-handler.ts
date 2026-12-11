@@ -419,7 +419,7 @@ export function useStreamHandler({
         messages: [{ role: "user", content: messageContent }],
       }
 
-      const recursionLimit = 100
+      const recursionLimit = 250
 
       let assistantContent = ""
       let assistantToolCalls: ToolCall[] = []

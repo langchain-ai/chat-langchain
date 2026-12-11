@@ -170,7 +170,7 @@ def _run_webhook(value: Any) -> Any:
     return value.get("webhook") or None
 
 
-MAX_RECURSION_LIMIT = 1000  # the web app sends 100; the platform default is 1000
+MAX_RECURSION_LIMIT = 1000  # the web app sends 250; the platform default is 1000
 
 
 def _clamp_recursion_limit(value: Any) -> None:

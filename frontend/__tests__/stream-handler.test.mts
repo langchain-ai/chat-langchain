@@ -30,13 +30,14 @@ const ai = (content: string, id = "answer") => ({ type: "ai", id, content, tool_
 const values = (content: string, id = "answer"): Chunk => ({ event: "values", data: { messages: [ai(content, id)] } })
 const tokens = (content: string): Chunk => ({ event: "messages", data: [ai(content), {}] })
 
-async function stream(chunks: Chunk[], interruptAt = -1) {
+async function stream(chunks: Chunk[], interruptAt = -1, graphSteps = chunks.length) {
   let messages: Message[] = []
   const states: Message[][] = []
   const shouldInterruptRef = { current: false }
   const client = {
     runs: {
-      async *stream() {
+      async *stream(_threadId: string, _agent: string, options: { config: { recursion_limit: number } }) {
+        if (options.config.recursion_limit < graphSteps) throw new Error("Graph recursion limit reached")
         for (const [index, chunk] of chunks.entries()) {
           if (index === interruptAt) shouldInterruptRef.current = true
           yield chunk
@@ -102,4 +103,11 @@ test("interruption keeps partial content and ignores subsequent values", async (
   assert.equal(message.status, "interrupted")
   assert.equal(message.wasInterrupted, true)
   assert.equal(result.assistantContent, "Partial answer")
+})
+
+test("a research turn that needs more than 100 graph steps returns a final answer", async () => {
+  const answer = "Research complete."
+  const { message, result } = await stream([values("Previous", "previous"), values(answer)], -1, 120)
+  assert.equal(message.status, "completed")
+  assert.equal(result.assistantContent, answer)
 })
