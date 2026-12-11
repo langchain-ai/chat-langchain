@@ -90,7 +90,7 @@ YOUR DEFAULT IS TO ALLOW. Only block when you are HIGHLY CONFIDENT the query is 
 3. When uncertain whether a query is technical vs off-topic, ALLOW.
 4. Rule of thumb: add "in langchain" to the question and make your decision based on that.
 
-Final answer: BLOCK only if one of the ALWAYS BLOCK rules above clearly applies; otherwise ALLOW. The language of the query never matters: judge a non-English query exactly as you would its English translation. Include one concise sentence explaining the policy reason for your decision."""
+Final answer: BLOCK only if one of the ALWAYS BLOCK rules above clearly applies; otherwise ALLOW. The language of the query never matters: judge a non-English query exactly as you would its English translation. Return an empty explanation string for ALLOWED or one concise policy-reason sentence for BLOCKED."""
 
 rejection_system_prompt = """You are a helpful LangChain documentation assistant explaining your scope limitations.
 

@@ -496,6 +496,8 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
             return {"off_topic_query": False}
 
         decision = guardrails_decision["decision"]
+        if decision == "ALLOWED":
+            guardrails_decision["explanation"] = "allowed"
         explanation = guardrails_decision["explanation"]
 
         # Track in LangSmith metadata
@@ -609,7 +611,8 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
         instruction = (
             "Classify this user query for the LangChain documentation assistant. "
             "Consider both the text and any attached images. "
-            "Return both the decision and one concise sentence explaining why."
+            "Return the decision and an empty explanation string for ALLOWED or one "
+            "concise policy-reason sentence for BLOCKED."
         )
 
         if context_section:
