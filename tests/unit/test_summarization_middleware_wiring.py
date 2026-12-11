@@ -1,5 +1,7 @@
 """Tests for summarization middleware retry/fallback wiring."""
 
+import pytest
+
 from src.agent import config
 from src.middleware.summarization_middleware import CustomSummarizationMiddleware
 from src.prompts.context_summary_prompt import context_summary_prompt
@@ -87,3 +89,94 @@ def test_entrypoint_primary_has_effective_limits():
 
     result = asyncio.run(chain(request, handler))
     assert result.model_response.result[-1].content == "Answer"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("has_user", [False, True])
+def test_model_calls_clear_only_large_prior_results(asynchronous, has_user):
+    import asyncio
+
+    from langchain.agents.factory import (
+        _chain_async_model_call_handlers,
+        _chain_model_call_handlers,
+    )
+    from langchain.agents.middleware.types import ModelRequest, ModelResponse
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    from agent import _PriorToolResultMiddleware, docs_agent_middleware
+
+    calls = AIMessage(
+        content="",
+        tool_calls=[
+            {"name": "read_file", "args": {"file_path": "/docs/a.md"}, "id": "a"},
+            {"name": "search_docs", "args": {"query": "graphs"}, "id": "b"},
+            {"name": "read_file", "args": {"file_path": "/docs/c.md"}, "id": "c"},
+        ],
+    )
+    large = ToolMessage("a" * 501, tool_call_id="a")
+    blocks = ToolMessage(
+        [{"type": "text", "text": "b" * 300}, "b" * 201], tool_call_id="b"
+    )
+    short = ToolMessage("c" * 500, tool_call_id="c")
+    current = ToolMessage("d" * 501, tool_call_id="d")
+    messages = [calls, large, blocks, short]
+    if has_user:
+        messages.extend(
+            [
+                HumanMessage("What about the next section?"),
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "read_file",
+                            "args": {"file_path": "/docs/d.md"},
+                            "id": "d",
+                        }
+                    ],
+                ),
+                current,
+            ]
+        )
+    request = ModelRequest(model=config.default_model, messages=messages)
+    selected = [
+        m
+        for m in docs_agent_middleware
+        if isinstance(m, _PriorToolResultMiddleware)
+        or m is config.model_fallback_middleware
+    ]
+    received = []
+
+    def handler(model_request):
+        received.append(model_request.messages)
+        if len(received) == 1:
+            raise RuntimeError("Primary model failed")
+        return ModelResponse(result=[AIMessage(content="Answer")])
+
+    async def async_handler(model_request):
+        return handler(model_request)
+
+    if asynchronous:
+        chain = _chain_async_model_call_handlers([m.awrap_model_call for m in selected])
+        asyncio.run(chain(request, async_handler))
+    else:
+        chain = _chain_model_call_handlers([m.wrap_model_call for m in selected])
+        chain(request, handler)
+
+    assert len(received) == 2
+    for model_messages in received:
+        if not has_user:
+            assert model_messages == messages
+            continue
+        assert model_messages[0] == calls
+        assert model_messages[3:] == messages[3:]
+        for result, call, arg in zip(
+            model_messages[1:3], calls.tool_calls, ["/docs/a.md", "graphs"]
+        ):
+            assert result.tool_call_id == call["id"]
+            assert call["name"] in result.content
+            assert arg in result.content
+            assert "cleared" in result.content
+            assert len(result.content.splitlines()) == 1
+
+    assert request.messages == messages
+    assert len(large.text) == len(blocks.text) == 501
