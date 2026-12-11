@@ -94,8 +94,14 @@ def _pending_key(messages: list) -> tuple:
     return (*run_part, human_part)
 
 
-_UNBOUND_TOOLS = frozenset(
-    {"ls", "write_file", "edit_file", "glob", "grep", "execute", "delete", "task"}
+_ALLOWED_TOOLS = frozenset(
+    {
+        "read_integration_page",
+        "fetch_langchain_pricing",
+        "search_support_articles",
+        "get_support_article_content",
+        "read_file",
+    }
 )
 _SKILL_FILES = (
     "/skills/checkpointer-recipes/SKILL.md",
@@ -126,6 +132,12 @@ def _tool_name(tool: BaseTool | dict) -> str | None:
     if isinstance(tool, dict):
         return tool.get("name") or tool.get("function", {}).get("name")
     return tool.name
+
+
+def _is_allowed_tool(name: str | None) -> bool:
+    return isinstance(name, str) and (
+        name.startswith("langchainDocs_") or name in _ALLOWED_TOOLS
+    )
 
 
 class GuardrailsDecision(TypedDict):
@@ -344,9 +356,7 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
     ) -> ModelResponse:
         """Omit unavailable tools and remember calls produced by the model."""
         request = request.override(
-            tools=[
-                tool for tool in request.tools if _tool_name(tool) not in _UNBOUND_TOOLS
-            ]
+            tools=[tool for tool in request.tools if _is_allowed_tool(_tool_name(tool))]
         )
         return self._remember_tool_calls(handler(request))
 
@@ -357,9 +367,7 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
     ) -> ModelResponse | AIMessage:
         """Await this turn's guardrails verdict alongside the first model call."""
         request = request.override(
-            tools=[
-                tool for tool in request.tools if _tool_name(tool) not in _UNBOUND_TOOLS
-            ]
+            tools=[tool for tool in request.tools if _is_allowed_tool(_tool_name(tool))]
         )
         pending = getattr(self, "_pending", None)
         entry = pending.pop(_pending_key(request.messages), None) if pending else None
@@ -418,10 +426,10 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[Any]],
     ) -> Any:
-        """Allow only shipped skill reads and refuse calls the model did not make."""
+        """Authorize docs tools, restricted skill reads, and only model-issued calls."""
         call = request.tool_call or {}
         name, call_id = call.get("name"), call.get("id")
-        if name in _UNBOUND_TOOLS or (
+        if not _is_allowed_tool(name) or (
             name == "read_file"
             and (call.get("args") or {}).get("file_path") not in _SKILL_FILES
         ):
