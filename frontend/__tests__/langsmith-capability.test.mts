@@ -49,9 +49,6 @@ function fakeClient(overrides: Partial<LangSmithCapabilityClient> = {}) {
     async readRunUsage() {
       return { prompt_tokens: 10, total_tokens: 20 }
     },
-    async shareRun() {
-      return "https://smith.langchain.com/public/example"
-    },
     async createFeedback() {
       return { id: "feedback-id" }
     },
@@ -116,6 +113,16 @@ test("rejects a run from a different thread", async () => {
     request({ action: "read", run_id: RUN_ID, thread_id: THREAD_ID }),
     "langsmith:trace-viewer",
     dependencies(client)
+  )
+
+  assert.equal(response.status, 403)
+})
+
+test("rejects publishing a trace through the read capability", async () => {
+  const response = await handleLangSmithCapability(
+    request({ action: "share", run_id: RUN_ID, thread_id: THREAD_ID }),
+    "langsmith:trace-viewer",
+    dependencies(fakeClient())
   )
 
   assert.equal(response.status, 403)

@@ -3,8 +3,8 @@ import type { LangSmithCapabilityClient } from "./langsmith-capability.ts"
 
 /**
  * Adapts the LangSmith SDK to the capability handler using the SmithDB v2 API
- * (`client.runs.retrieve`, `client.traces.listRuns`, `client.runs.share`).
- * The v1 `readRun` / `shareRun` calls are removed on Jan 31, 2027:
+ * (`client.runs.retrieve`, `client.traces.listRuns`).
+ * The v1 `readRun` call is removed on Jan 31, 2027:
  * https://docs.langchain.com/langsmith/smithdb-sdk-migration-runs
  */
 
@@ -169,20 +169,6 @@ export function createLangSmithCapabilityClient(
         ...window,
       })
       return sumUsage(runId, items as Array<Record<string, unknown>>)
-    },
-
-    async shareRun(runId, run) {
-      const projectId = await resolveProjectId()
-      await client.runs.share.create(runId, {
-        session_id: projectId,
-        trace_id: stringField(run, "trace_id"),
-      })
-      const shared = await client.runs.retrieve(runId, {
-        project_id: projectId,
-        selects: ["SHARE_URL"],
-      })
-      if (!shared.share_url) throw new Error("Run has no share URL")
-      return shared.share_url
     },
 
     async createFeedback(runId, key, options) {

@@ -150,19 +150,3 @@ export async function readRun(
     throw new Error(`Failed to fetch run: ${error.message || "Network error"}`)
   }
 }
-
-/**
- * Generate a public trace URL for a LangSmith run.
- */
-export async function shareRun(
-  runId: string,
-  threadId: string,
-  auth: LangSmithAuth
-): Promise<string> {
-  const data = await callCapability<{ url: string }>(
-    CAPABILITY_TRACE_VIEWER,
-    { action: "share", run_id: runId, thread_id: threadId },
-    auth
-  )
-  return data.url
-}

@@ -4,7 +4,7 @@ import { Text } from "@langchain/macaw-components/Text"
 import { useState, useEffect, useCallback, useRef, useMemo } from "react"
 import type { ChatComposerInputHandle } from "@langchain/macaw-components/ChatComposer"
 import type { ClientProfile } from "@/lib/hooks"
-import { readRun, shareRun, type LangSmithAuth } from "@/lib/api/langsmith"
+import { readRun, type LangSmithAuth } from "@/lib/api/langsmith"
 import type { Message, ImageAttachment } from "@/lib/types"
 import { createUserMessage, generateMessageId } from "@/lib/utils/chat"
 import { keepUnsyncedLocalMessages, restoreThreadMessages } from "@/lib/utils/chat/history"
@@ -451,7 +451,7 @@ export function ChatInterface({
         // Use Promise.all to batch all updates and prevent race conditions
         const messagesNeedingMetadata = convertedMessages.filter(
           (msg): msg is Message & { runId: string } =>
-            !!msg.runId && msg.role === 'assistant' && (!msg.usageMetadata || !msg.shareUrl)
+            !!msg.runId && msg.role === 'assistant' && !msg.usageMetadata
         )
 
         if (messagesNeedingMetadata.length > 0) {
@@ -462,7 +462,6 @@ export function ChatInterface({
 
                 let usageMetadata = msg.usageMetadata
                 let thinkingDuration = msg.thinkingDuration
-                let shareUrl = msg.shareUrl
 
                 if (!msg.usageMetadata) {
                   const run = await readRun(msg.runId, threadId, langsmithAuth)
@@ -483,15 +482,7 @@ export function ChatInterface({
                   }
                 }
 
-                if (!msg.shareUrl) {
-                  try {
-                    shareUrl = await shareRun(msg.runId, threadId, langsmithAuth)
-                  } catch {
-                    // Share URL might not exist yet, that's ok
-                  }
-                }
-
-                if (!usageMetadata && !thinkingDuration && !shareUrl) {
+                if (!usageMetadata && !thinkingDuration) {
                   return null
                 }
 
@@ -499,7 +490,6 @@ export function ChatInterface({
                   messageId: msg.id,
                   usageMetadata,
                   thinkingDuration,
-                  shareUrl,
                 }
               } catch (error) {
                 console.log(`Could not fetch metadata for run ${msg.runId}:`, error)
@@ -520,7 +510,6 @@ export function ChatInterface({
                       ...m,
                       usageMetadata: update.usageMetadata || m.usageMetadata,
                       thinkingDuration: update.thinkingDuration || m.thinkingDuration,
-                      shareUrl: update.shareUrl || m.shareUrl,
                     }
                   : m
               }))
