@@ -1,5 +1,6 @@
 """Managed Deep Agent entrypoint for Chat LangChain."""
 
+from deepagents.middleware.subagents import GENERAL_PURPOSE_SUBAGENT
 from managed_deepagents import define_deep_agent
 
 from src.agent.config import (
@@ -79,5 +80,20 @@ agent = define_deep_agent(
     model="google_genai:gemini-3.5-flash-lite",
     tools=docs_agent_tools,
     middleware=docs_agent_middleware,
+    subagents=[
+        {
+            "name": "general-purpose",
+            "async": True,
+            "description": GENERAL_PURPOSE_SUBAGENT["description"],
+            "system_prompt": (
+                GENERAL_PURPOSE_SUBAGENT["system_prompt"]
+                + "\n\nReplace user-pasted API keys, tokens, and other credentials "
+                "with placeholders such as YOUR_API_KEY_HERE whenever quoting their "
+                "input. Redact any value that may be a secret."
+            ),
+            "skills": ["/skills/"],
+            "middleware": docs_agent_middleware,
+        },
+    ],
     metadata=build_docs_agent_trace_metadata(),
 )
