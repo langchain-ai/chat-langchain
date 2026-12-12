@@ -1,6 +1,8 @@
 """Lenient guardrails middleware to filter only egregious misuse."""
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import random
@@ -21,6 +23,7 @@ from langchain.chat_models import init_chat_model
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables.config import var_child_runnable_config
 from langchain_core.tools import BaseTool
+from langchain_openai import ChatOpenAI
 from langgraph.runtime import Runtime
 from langsmith import Client
 from typing_extensions import NotRequired, TypedDict
@@ -725,6 +728,11 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
 
         for model_index, (model_name, llm) in enumerate(self.classifier_llms):
             structured_llm = llm.with_structured_output(GuardrailsDecision)
+            if model_index == 0 and isinstance(llm, ChatOpenAI):
+                prompt_version = hashlib.sha256(
+                    json.dumps(prompt[0].content, sort_keys=True).encode()
+                ).hexdigest()
+                structured_llm = structured_llm.bind(prompt_cache_key=prompt_version)
 
             for attempt in range(GUARDRAILS_MAX_RETRIES + 1):
                 try:
