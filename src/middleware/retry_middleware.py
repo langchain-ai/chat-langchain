@@ -37,6 +37,14 @@ class MalformedResponseError(Exception):
     pass
 
 
+def is_gemini_spending_cap_error(error: BaseException) -> bool:
+    """Identify the monthly billing cap in Gemini's wrapped 429 response."""
+    return (
+        type(error).__name__ == "GoogleRateLimitError"
+        and "monthly spending cap" in str(error).lower()
+    )
+
+
 class ModelRetryMiddleware(AgentMiddleware):
     """Retry exceptions and unusable model responses before fallback."""
 
@@ -88,7 +96,7 @@ class ModelRetryMiddleware(AgentMiddleware):
                         response = await asyncio.wait_for(
                             handler(request), timeout=self.attempt_deadline
                         )
-                    except asyncio.TimeoutError as exc:
+                    except TimeoutError as exc:
                         raise ModelAttemptTimeoutError(
                             f"Model attempt exceeded {self.attempt_deadline:.0f}s"
                         ) from exc
@@ -113,8 +121,9 @@ class ModelRetryMiddleware(AgentMiddleware):
                 return response
 
             except Exception as e:
-                # A stalled model should hand control to fallback immediately.
-                if isinstance(e, ModelAttemptTimeoutError):
+                if isinstance(
+                    e, ModelAttemptTimeoutError
+                ) or is_gemini_spending_cap_error(e):
                     raise
 
                 # Don't retry client errors (4xx) - they indicate an invalid

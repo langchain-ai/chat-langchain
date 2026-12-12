@@ -23,6 +23,7 @@ from src.middleware.retry_middleware import (
     RETRYABLE_FINISH_REASONS,
     MalformedResponseError,
     ModelRetryMiddleware,
+    is_gemini_spending_cap_error,
 )
 from src.middleware.tool_retry_middleware import ToolRetryMiddleware
 
@@ -218,12 +219,21 @@ def _experiment_metadata(arm: str, role: str) -> dict[str, str]:
     return metadata
 
 
+def _init_model(model: str, **kwargs):
+    # The SDK retries 429s by status alone. Let the application inspect the error.
+    if model.startswith("google_genai:"):
+        kwargs["max_retries"] = 1
+    return init_chat_model(
+        model=model,
+        max_tokens=MODEL_MAX_TOKENS,
+        timeout=MODEL_REQUEST_TIMEOUT,
+        **kwargs,
+    )
+
+
 # Primary model (control arm). Public callers cannot switch this at runtime.
-default_model = init_chat_model(
-    model=DEFAULT_MODEL.id,
-    max_tokens=MODEL_MAX_TOKENS,
-    timeout=MODEL_REQUEST_TIMEOUT,
-    metadata=_experiment_metadata(ARM_CONTROL, "primary"),
+default_model = _init_model(
+    DEFAULT_MODEL.id, metadata=_experiment_metadata(ARM_CONTROL, "primary")
 )
 logger.info(f"Default model: {DEFAULT_MODEL.name} ({DEFAULT_MODEL.id})")
 
@@ -236,13 +246,17 @@ def _raise_for_retryable_finish_reason(response: object) -> object:
     return response
 
 
+def _retry_summary_error(error: BaseException) -> bool:
+    return isinstance(error, Exception) and not is_gemini_spending_cap_error(error)
+
+
 def _init_retrying_model(model: str) -> Runnable:
     return (
-        init_chat_model(
-            model=model, max_tokens=MODEL_MAX_TOKENS, timeout=MODEL_REQUEST_TIMEOUT
-        )
-        | RunnableLambda(_raise_for_retryable_finish_reason)
-    ).with_retry(stop_after_attempt=MAX_RETRIES + 1)
+        _init_model(model) | RunnableLambda(_raise_for_retryable_finish_reason)
+    ).with_retry(
+        retry_if_exception_type=_retry_summary_error,
+        stop_after_attempt=MAX_RETRIES + 1,
+    )
 
 
 def init_retry_fallback_model(model: str) -> Runnable:
@@ -266,10 +280,8 @@ tool_retry_middleware = ToolRetryMiddleware(max_attempts=3)
 
 def _experiment_model(model: str, *, arm: str, role: str, **kwargs: object):
     """Init a chat model whose LangSmith runs say which arm and role they served."""
-    return init_chat_model(
-        model=model,
-        max_tokens=MODEL_MAX_TOKENS,
-        timeout=MODEL_REQUEST_TIMEOUT,
+    return _init_model(
+        model,
         metadata=_experiment_metadata(arm, role),
         **kwargs,
     )
