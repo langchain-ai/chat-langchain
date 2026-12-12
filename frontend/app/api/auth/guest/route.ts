@@ -1,12 +1,10 @@
 import { cookies } from "next/headers"
 import { NextResponse } from "next/server"
 import {
-  newGuestSubject,
   readGuestToken,
   renewGuestToken,
   requestClientIp,
   signForwardedIp,
-  signGuestToken,
 } from "@/lib/server/guest-token"
 
 const COOKIE_NAME = "chat_langchain_guest"
@@ -95,13 +93,14 @@ export async function POST(request: Request) {
       if (minted.retryAfter) limited.headers.set("Retry-After", minted.retryAfter)
       return limited
     }
-    // Engine down or not reachable: chat won't work either, but keep the old
-    // local mint so a blip there doesn't block guests from loading the page.
-    source = minted.kind === "token" ? "engine" : "local"
-    token =
-      minted.kind === "token"
-        ? minted.token
-        : signGuestToken(secret, newGuestSubject())
+    if (minted.kind === "unavailable") {
+      return NextResponse.json(
+        { error: "Guest authentication is unavailable" },
+        { status: 503 }
+      )
+    }
+    source = "engine"
+    token = minted.token
   }
   const guestId = readGuestToken(secret, token)?.sub
   if (!guestId) {
