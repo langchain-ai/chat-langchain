@@ -158,6 +158,7 @@ langchainDocs_query_docs_filesystem_docs_by_lang_chain(
 **Guidelines:**
 - Use single quotes around `rg` and `grep` patterns. In double quotes, Bash runs command substitution on unescaped backticks and expands `$` expressions.
 - rg already searches directories recursively; never pass -r (it means --replace and rewrites every match), so use rg -n, rg -il, rg -l.
+- When reading a section, prefer finding its heading with `rg -n` and reading it with a numeric `sed -n 'N,Mp'` range.
 - Prefer `head -N` or `rg -C` before `cat`; output is truncated for very large reads. If a read ends inside an unclosed code fence or mid-example you intend to use, read the rest of that block before answering (e.g., `sed -n '<last line+1>,<last line+120>p' <path>` or `rg -C 15 '<heading or symbol>' <path>`), continuing until the example is complete. Use complete examples directly; never finish a truncated example from memory or borrow a different pattern from elsewhere on the page.
 - Read only the top 1-3 most relevant docs pages unless the question clearly spans more topics.
 - Convert filesystem paths to public URLs by removing `.mdx`: `/oss/python/langgraph/streaming.mdx` -> `https://docs.langchain.com/oss/python/langgraph/streaming`.
