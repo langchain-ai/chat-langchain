@@ -30,6 +30,7 @@ class FakeStructuredModel:
 
     async def ainvoke(self, prompt, config=None):  # noqa: ARG002
         self.calls += 1
+        self.config = config
         outcome = self.outcomes.pop(0)
         if isinstance(outcome, Exception):
             raise outcome
@@ -64,6 +65,27 @@ def test_guardrails_falls_back_after_primary_retries(monkeypatch):
     assert result["decision"] == "ALLOWED"
     assert primary.calls == 2
     assert fallback.calls == 1
+
+
+def test_guardrails_classifier_runs_are_tagged_as_middleware():
+    """The classifier keeps the run's metadata and is tagged as middleware."""
+    model = FakeStructuredModel([{"decision": "ALLOWED", "explanation": "On topic."}])
+    middleware = _middleware_with_models(("primary", model))
+    token = guardrails_module.var_child_runnable_config.set(
+        {"metadata": {"thread_id": "thread-1"}}
+    )
+    try:
+        asyncio.run(
+            middleware._classify_query([HumanMessage(content="How do agents work?")])
+        )
+    finally:
+        guardrails_module.var_child_runnable_config.reset(token)
+
+    assert model.config["metadata"] == {
+        "thread_id": "thread-1",
+        "ls_agent_type": "middleware",
+    }
+    assert model.config["tags"] == ["guardrails"]
 
 
 def test_guardrails_raises_after_all_models_exhaust_retries(monkeypatch):
