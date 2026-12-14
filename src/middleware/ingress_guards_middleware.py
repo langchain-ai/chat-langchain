@@ -18,7 +18,8 @@ import re
 from typing import Any
 
 import langsmith as ls
-from langchain.agents.middleware import AgentMiddleware, AgentState
+from langchain.agents.middleware import AgentMiddleware, AgentState, hook_config
+from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.runtime import Runtime
 
 #: Upper bound on user-provided text, matching the previous ``MAX_MESSAGE_CHARS``.
@@ -46,11 +47,40 @@ _SECRET_RE = re.compile(
 class IngressGuardsMiddleware(AgentMiddleware):
     """Cap user input and redact credentials at agent ingress."""
 
+    @hook_config(can_jump_to=["end"])
     def before_agent(
         self, state: AgentState, runtime: Runtime
     ) -> dict[str, Any] | None:
-        """Cap and redact the latest user message before downstream processing."""
+        """Reject empty conversations and sanitize the latest user message."""
         messages = state.get("messages", [])
+        last_message = messages[-1] if messages else None
+        resuming_tools = isinstance(last_message, AIMessage) and last_message.tool_calls
+        if not resuming_tools and not any(
+            isinstance(message, HumanMessage)
+            and message.additional_kwargs.get("lc_source") != "summarization"
+            and (
+                message.text.strip()
+                or (
+                    isinstance(message.content, list)
+                    and any(
+                        isinstance(block, dict)
+                        and block.get("type") not in (None, "text")
+                        for block in message.content
+                    )
+                )
+            )
+            for message in reversed(messages)
+        ):
+            return {
+                "messages": [
+                    AIMessage(
+                        content="Hi! I'm Chat LangChain. What would you like to know "
+                        "about LangChain, LangGraph, LangSmith or Deep Agents?"
+                    )
+                ],
+                "jump_to": "end",
+            }
+
         for message in reversed(messages):
             if getattr(message, "type", None) == "human":
                 capped = self._truncate_content(message.content)

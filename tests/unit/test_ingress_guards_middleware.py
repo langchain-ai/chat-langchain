@@ -37,6 +37,96 @@ def test_before_agent_noop_when_under_cap():
     assert middleware.before_agent(state, runtime=SimpleNamespace()) is None
 
 
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [],
+        [HumanMessage(content=" \n\t")],
+        [HumanMessage(content=[" ", {"type": "text", "text": "\n"}])],
+        [
+            HumanMessage(
+                content="Summary of earlier requests",
+                additional_kwargs={"lc_source": "summarization"},
+            )
+        ],
+    ],
+)
+def test_empty_conversation_ends_without_a_model(messages):
+    from langchain.agents import create_agent
+    from langchain_core.language_models.fake_chat_models import (
+        FakeMessagesListChatModel,
+    )
+
+    graph = create_agent(
+        FakeMessagesListChatModel(responses=[]),
+        middleware=[IngressGuardsMiddleware()],
+    )
+
+    result = graph.invoke({"messages": messages})
+
+    assert result["messages"][:-1] == messages
+    reply = result["messages"][-1]
+    assert isinstance(reply, AIMessage)
+    assert reply.content == (
+        "Hi! I'm Chat LangChain. What would you like to know about "
+        "LangChain, LangGraph, LangSmith or Deep Agents?"
+    )
+
+
+def test_before_agent_accepts_media_without_text():
+    human = HumanMessage(
+        content=[
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+        ]
+    )
+
+    assert (
+        IngressGuardsMiddleware().before_agent(
+            {"messages": [human]}, runtime=SimpleNamespace()
+        )
+        is None
+    )
+
+
+def test_graph_continues_pending_tool_call_without_human_input():
+    from langchain.agents import create_agent
+    from langchain_core.language_models.fake_chat_models import (
+        FakeMessagesListChatModel,
+    )
+
+    graph = create_agent(
+        FakeMessagesListChatModel(responses=[AIMessage(content="Done")]),
+        middleware=[IngressGuardsMiddleware()],
+    )
+    pending = AIMessage(
+        content="", tool_calls=[{"name": "read_docs", "args": {}, "id": "call-1"}]
+    )
+
+    result = graph.invoke({"messages": [pending]})
+
+    assert result["messages"][:-1] == [pending]
+    assert result["messages"][-1].content == "Done"
+
+
+def test_pending_tool_resume_still_redacts_summary(redaction_run, run_metadata):
+    summary = HumanMessage(
+        content="Earlier credential tvly-test123",
+        additional_kwargs={"lc_source": "summarization"},
+        id="summary",
+    )
+    pending = AIMessage(
+        content="", tool_calls=[{"name": "read_docs", "args": {}, "id": "call-1"}]
+    )
+
+    update = IngressGuardsMiddleware().before_agent(
+        {"messages": [summary, pending]}, runtime=SimpleNamespace()
+    )
+
+    assert update["messages"][0].id == "summary"
+    assert update["messages"][0].content == "Earlier credential [REDACTED_SECRET]"
+    assert run_metadata["secret_redacted"] is True
+
+
 def test_build_docs_agent_trace_metadata_includes_provenance_and_version(monkeypatch):
     monkeypatch.setenv("LANGCHAIN_REVISION_ID", "rev-a")
     monkeypatch.setenv("LANGSMITH_HOST_REVISION_ID", "rev-b")
@@ -408,8 +498,8 @@ def test_secret_redaction_is_not_quadratic_on_repeated_labels():
     import time
 
     from src.middleware.ingress_guards_middleware import (
-        MAX_MESSAGE_CHARS,
         _SECRET_RE,
+        MAX_MESSAGE_CHARS,
     )
 
     text = ("key=" * MAX_MESSAGE_CHARS)[:MAX_MESSAGE_CHARS]
