@@ -43,14 +43,14 @@ function fakeClient(overrides: Partial<LangSmithCapabilityClient> = {}) {
         id: runId,
         inputs: { private: true },
         outputs: { private: true },
+        metadata: { private: true },
+        url: "https://example.com/internal",
+        share_url: "https://example.com/legacy-share",
         extra: { metadata: { thread_id: THREAD_ID } },
       }
     },
     async readRunUsage() {
       return { prompt_tokens: 10, total_tokens: 20 }
-    },
-    async shareRun() {
-      return "https://smith.langchain.com/public/example"
     },
     async createFeedback() {
       return { id: "feedback-id" }
@@ -99,6 +99,44 @@ test("requires caller authentication before reading LangSmith", async () => {
   )
 
   assert.equal(response.status, 401)
+  assert.equal(readRunCalled, false)
+})
+
+test("requires MDA thread access before reading a run summary", async () => {
+  let readRunCalled = false
+  const client = fakeClient({
+    async readRun() {
+      readRunCalled = true
+      return {}
+    },
+  })
+
+  const response = await handleLangSmithCapability(
+    request({ action: "read", run_id: RUN_ID, thread_id: THREAD_ID }),
+    "langsmith:trace-viewer",
+    dependencies(client, new Response(null, { status: 404 }))
+  )
+
+  assert.equal(response.status, 403)
+  assert.equal(readRunCalled, false)
+})
+
+test("rejects the retired share action even for an authorized thread", async () => {
+  let readRunCalled = false
+  const client = fakeClient({
+    async readRun() {
+      readRunCalled = true
+      return {}
+    },
+  })
+
+  const response = await handleLangSmithCapability(
+    request({ action: "share", run_id: RUN_ID, thread_id: THREAD_ID }),
+    "langsmith:trace-viewer",
+    dependencies(client)
+  )
+
+  assert.equal(response.status, 403)
   assert.equal(readRunCalled, false)
 })
 

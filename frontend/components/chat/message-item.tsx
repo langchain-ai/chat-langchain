@@ -476,7 +476,7 @@ export const MessageItem = memo(function MessageItem({
               .
             </Text>
           )}
-          {(metadata.length > 0 || message.shareUrl) && (
+          {metadata.length > 0 && (
             // Like earlier messages' footers, metadata appears on hover or
             // focus; touch screens, which cannot hover, always show it.
             <span className="inline-flex flex-wrap items-center gap-x-3 gap-y-1 pl-1 transition-opacity duration-fast group-focus-within/chat-message:transition-none motion-reduce:transition-none pointer-fine:opacity-0 pointer-fine:group-hover/chat-message:opacity-100 pointer-fine:group-focus-within/chat-message:opacity-100">
@@ -502,16 +502,6 @@ export const MessageItem = memo(function MessageItem({
                   {item.value}
                 </Text>
               ))}
-              {message.shareUrl && (
-                <Link
-                  href={message.shareUrl}
-                  variant="xs"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  View trace
-                </Link>
-              )}
             </span>
           )}
         </>

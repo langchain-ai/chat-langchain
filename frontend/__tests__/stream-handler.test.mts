@@ -2,6 +2,8 @@ import assert from "node:assert/strict"
 import { existsSync } from "node:fs"
 import { registerHooks } from "node:module"
 import test from "node:test"
+import type { LangSmithAuth } from "../lib/api/langsmith.ts"
+import { loadHistoryRunSummaries, restoreThreadMessages } from "../lib/utils/chat/history.ts"
 import type { Message } from "../lib/types/messages.ts"
 
 const hooks = registerHooks({
@@ -23,6 +25,7 @@ const hooks = registerHooks({
 })
 process.env.NEXT_PUBLIC_LANGGRAPH_API_URL = "http://127.0.0.1:2024"
 const { useStreamHandler } = await import("../lib/hooks/chat/use-stream-handler.ts")
+const { readRun } = await import("../lib/api/langsmith.ts")
 hooks.deregister()
 
 type Chunk = { event: string; data: unknown }
@@ -30,7 +33,7 @@ const ai = (content: string, id = "answer") => ({ type: "ai", id, content, tool_
 const values = (content: string, id = "answer"): Chunk => ({ event: "values", data: { messages: [ai(content, id)] } })
 const tokens = (content: string): Chunk => ({ event: "messages", data: [ai(content), {}] })
 
-async function stream(chunks: Chunk[], interruptAt = -1, graphSteps = chunks.length) {
+async function stream(chunks: Chunk[], interruptAt = -1, graphSteps = chunks.length, auth: LangSmithAuth = { token: null }) {
   let messages: Message[] = []
   const states: Message[][] = []
   const shouldInterruptRef = { current: false }
@@ -53,7 +56,7 @@ async function stream(chunks: Chunk[], interruptAt = -1, graphSteps = chunks.len
       states.push(messages)
     },
     shouldInterruptRef,
-    auth: {} as never,
+    auth,
   })
   const result = await processStream("Question", "reply")
   return { message: messages.find((message) => message.id === "reply")!, result, states }
@@ -110,4 +113,49 @@ test("a research turn that needs more than 100 graph steps returns a final answe
   const { message, result } = await stream([values("Previous", "previous"), values(answer)], -1, 120)
   assert.equal(message.status, "completed")
   assert.equal(result.assistantContent, answer)
+})
+
+const runSummary = {
+  prompt_tokens: 12,
+  completion_tokens: 8,
+  total_tokens: 20,
+  start_time: "2026-01-01T00:00:00Z",
+  end_time: "2026-01-01T00:00:01Z",
+}
+const runAuth = { token: "test-token", region: "us" }
+
+function runRequest(_input: unknown, options?: RequestInit) {
+  return Promise.resolve(Response.json({ data: runSummary }))
+}
+
+function assertOnlyRunRead(calls: { arguments: unknown[] }[]) {
+  assert.deepEqual(calls.map(({ arguments: args }) => JSON.parse((args[1] as RequestInit).body as string)), [
+    { action: "read", run_id: "run", thread_id: "thread" },
+  ])
+}
+
+test("stream completion reads usage without sharing a trace", async ({ mock }) => {
+  mock.timers.enable({ apis: ["setTimeout"] })
+  const requests = mock.method(globalThis, "fetch", runRequest)
+  const chunks = [{ event: "metadata", data: { run_id: "run" } }, values("Final answer")]
+  const { result, states } = await stream(chunks, -1, chunks.length, runAuth)
+
+  assert.equal(result.runId, "run")
+  mock.timers.tick(1000)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assertOnlyRunRead(requests.mock.calls)
+  assert.equal(states.at(-1)?.find((message) => message.id === "reply")?.usageMetadata?.total_tokens, 20)
+})
+
+test("history enrichment reads a private summary without sharing a trace", async ({ mock }) => {
+  const requests = mock.method(globalThis, "fetch", runRequest)
+  const messages = restoreThreadMessages([
+    { type: "ai", id: "answer", content: "Final answer", run_id: "run" },
+  ], "thread")
+  const [update] = await loadHistoryRunSummaries(messages, (runId) => readRun(runId, "thread", runAuth))
+
+  assertOnlyRunRead(requests.mock.calls)
+  assert.equal(update?.messageId, "answer")
+  assert.equal(update?.usageMetadata.total_tokens, 20)
+  assert.equal(update?.thinkingDuration, 1000)
 })

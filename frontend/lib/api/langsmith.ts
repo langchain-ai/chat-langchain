@@ -27,6 +27,17 @@ export interface LangSmithAuth {
   region?: string | null
 }
 
+export interface RunSummary {
+  start_time?: string
+  end_time?: string
+  prompt_tokens?: number
+  completion_tokens?: number
+  total_tokens?: number
+  prompt_cost?: number
+  completion_cost?: number
+  total_cost?: number
+}
+
 interface ApiError {
   error: string
 }
@@ -138,9 +149,9 @@ export async function readRun(
   runId: string,
   threadId: string,
   auth: LangSmithAuth
-): Promise<any> {
+): Promise<RunSummary> {
   try {
-    return await callCapability<any>(
+    return await callCapability<RunSummary>(
       CAPABILITY_TRACE_VIEWER,
       { action: "read", run_id: runId, thread_id: threadId },
       auth
@@ -149,20 +160,4 @@ export async function readRun(
     logger.error(`[LangSmith] Failed to fetch run ${runId}`, error)
     throw new Error(`Failed to fetch run: ${error.message || "Network error"}`)
   }
-}
-
-/**
- * Generate a public trace URL for a LangSmith run.
- */
-export async function shareRun(
-  runId: string,
-  threadId: string,
-  auth: LangSmithAuth
-): Promise<string> {
-  const data = await callCapability<{ url: string }>(
-    CAPABILITY_TRACE_VIEWER,
-    { action: "share", run_id: runId, thread_id: threadId },
-    auth
-  )
-  return data.url
 }

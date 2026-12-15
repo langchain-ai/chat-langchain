@@ -4,10 +4,10 @@ import { Text } from "@langchain/macaw-components/Text"
 import { useState, useEffect, useCallback, useRef, useMemo } from "react"
 import type { ChatComposerInputHandle } from "@langchain/macaw-components/ChatComposer"
 import type { ClientProfile } from "@/lib/hooks"
-import { readRun, shareRun, type LangSmithAuth } from "@/lib/api/langsmith"
+import { readRun, type LangSmithAuth } from "@/lib/api/langsmith"
 import type { Message, ImageAttachment } from "@/lib/types"
 import { createUserMessage, generateMessageId } from "@/lib/utils/chat"
-import { keepUnsyncedLocalMessages, restoreThreadMessages } from "@/lib/utils/chat/history"
+import { keepUnsyncedLocalMessages, loadHistoryRunSummaries, restoreThreadMessages } from "@/lib/utils/chat/history"
 import { failActiveRun, settleInterruptedMessages } from "@/lib/utils/chat/presentation"
 import { claimInitialPrompt, getAttachedTextLength, limitComposerInput } from "@/lib/utils/chat/composer-state"
 import { truncate } from "@/lib/utils/string"
@@ -385,8 +385,7 @@ export function ChatInterface({
 
         // Only set messages if we're still on the same thread (prevent race conditions)
         if (currentThreadId === threadId) {
-          // Merge with existing messages to preserve client-side metadata (shareUrl, usageMetadata, thinkingDuration)
-          // This prevents race conditions where generateShareLink() updates get overwritten by history reload
+          // Merge with existing messages to preserve client-side usage and timing.
           setMessages(prev => {
             // Build lookup maps by message ID, runId, and content hash (for matching when IDs differ)
             // Client-generated IDs differ from backend IDs, and backend doesn't always have runId
@@ -400,7 +399,7 @@ export function ChatInterface({
             const existingByContent = new Map(
               prev.filter(m => m.role === 'assistant').map(m => [
                 `${m.role}:${m.content.slice(0, 100)}`,
-                { shareUrl: m.shareUrl, usageMetadata: m.usageMetadata, thinkingDuration: m.thinkingDuration, runId: m.runId }
+                { usageMetadata: m.usageMetadata, thinkingDuration: m.thinkingDuration, runId: m.runId }
               ])
             )
 
@@ -418,7 +417,6 @@ export function ChatInterface({
                   ...msg,
                   // Preserve runId from existing if backend doesn't have it
                   runId: msg.runId || existing.runId,
-                  shareUrl: msg.shareUrl || existing.shareUrl,
                   usageMetadata: msg.usageMetadata || existing.usageMetadata,
                   thinkingDuration: msg.thinkingDuration ?? existing.thinkingDuration,
                   // Execution/attachment state needs an exact identity match;
@@ -447,85 +445,21 @@ export function ChatInterface({
           return
         }
 
-        // Fetch metadata from LangSmith for messages that have runIds but missing metadata
-        // Use Promise.all to batch all updates and prevent race conditions
-        const messagesNeedingMetadata = convertedMessages.filter(
-          (msg): msg is Message & { runId: string } =>
-            !!msg.runId && msg.role === 'assistant' && (!msg.usageMetadata || !msg.shareUrl)
+        const runSummaries = await loadHistoryRunSummaries(
+          convertedMessages,
+          (runId) => readRun(runId, threadId, langsmithAuth)
         )
-
-        if (messagesNeedingMetadata.length > 0) {
-          const metadataUpdates = await Promise.all(
-            messagesNeedingMetadata.map(async (msg) => {
-              try {
-                console.log(`Fetching metadata from LangSmith for message ${msg.id} with runId ${msg.runId}`)
-
-                let usageMetadata = msg.usageMetadata
-                let thinkingDuration = msg.thinkingDuration
-                let shareUrl = msg.shareUrl
-
-                if (!msg.usageMetadata) {
-                  const run = await readRun(msg.runId, threadId, langsmithAuth)
-
-                  if (run) {
-                    usageMetadata = {
-                      input_tokens: run.prompt_tokens || 0,
-                      output_tokens: run.completion_tokens || 0,
-                      total_tokens: run.total_tokens || 0,
-                      input_cost: (run as any).prompt_cost || 0,
-                      output_cost: (run as any).completion_cost || 0,
-                      total_cost: (run as any).total_cost || 0,
-                    }
-
-                    thinkingDuration = run.end_time && run.start_time
-                      ? new Date(run.end_time).getTime() - new Date(run.start_time).getTime()
-                      : undefined
-                  }
+        if (currentThreadId === threadId && runSummaries.length > 0) {
+          setMessages(prev => prev.map(m => {
+            const update = runSummaries.find(u => u.messageId === m.id)
+            return update
+              ? {
+                  ...m,
+                  usageMetadata: update.usageMetadata,
+                  thinkingDuration: update.thinkingDuration ?? m.thinkingDuration,
                 }
-
-                if (!msg.shareUrl) {
-                  try {
-                    shareUrl = await shareRun(msg.runId, threadId, langsmithAuth)
-                  } catch {
-                    // Share URL might not exist yet, that's ok
-                  }
-                }
-
-                if (!usageMetadata && !thinkingDuration && !shareUrl) {
-                  return null
-                }
-
-                return {
-                  messageId: msg.id,
-                  usageMetadata,
-                  thinkingDuration,
-                  shareUrl,
-                }
-              } catch (error) {
-                console.log(`Could not fetch metadata for run ${msg.runId}:`, error)
-                return null
-              }
-            })
-          )
-
-          // Apply all metadata updates in a single state update
-          // Check thread ID again to prevent race conditions
-          if (currentThreadId === threadId) {
-            const validUpdates = metadataUpdates.filter((u): u is NonNullable<typeof u> => u !== null)
-            if (validUpdates.length > 0) {
-              setMessages(prev => prev.map(m => {
-                const update = validUpdates.find(u => u.messageId === m.id)
-                return update
-                  ? {
-                      ...m,
-                      usageMetadata: update.usageMetadata || m.usageMetadata,
-                      thinkingDuration: update.thinkingDuration || m.thinkingDuration,
-                      shareUrl: update.shareUrl || m.shareUrl,
-                    }
-                  : m
-              }))
-            }
-          }
+              : m
+          }))
         }
       } catch (error) {
         console.error("Unexpected error loading thread history:", error)

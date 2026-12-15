@@ -17,6 +17,21 @@ test("restores one final answer while retaining ordered tool calls and actual re
   assert.equal("output" in payload[1]!.tool_calls![0]!, false)
 })
 
+test("ignores legacy public trace links when restoring messages", () => {
+  const [message] = restoreThreadMessages([
+    { type: "ai", content: "Planning", shareUrl: "https://example.com/old-link" },
+    {
+      type: "ai",
+      content: "Final answer",
+      run_id: "run",
+      response_metadata: { share_url: "https://example.com/another-old-link" },
+    },
+  ], "thread")
+  assert.equal(message?.runId, "run")
+  assert.equal(message?.content, "Final answer")
+  assert.equal(Object.hasOwn(message!, "shareUrl"), false)
+})
+
 test("keeps image-only messages and deterministic IDs for multimodal history", () => {
   const payload = [{ role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,aGVsbG8=" } }] }]
   const first = restoreThreadMessages(payload, "thread")

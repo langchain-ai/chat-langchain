@@ -16,7 +16,6 @@ function fakeSdk(overrides: Record<string, unknown> = {}): LangSmithSdkClient {
       async retrieve() {
         return {}
       },
-      share: { async create() { return { share_token: "token" } } },
     },
     traces: { async listRuns() { return { items: [] } } },
     sessions: {
@@ -200,34 +199,6 @@ test("reports no usage while an LLM call under the run is in progress", async ()
   })
 
   assert.deepEqual(usage, ZERO_USAGE)
-})
-
-test("shares the trace and returns its share URL", async () => {
-  let shareCall: unknown
-  const client = createLangSmithCapabilityClient(
-    fakeSdk({
-      runs: {
-        share: {
-          async create(runId: string, body: unknown) {
-            shareCall = { runId, body }
-            return { share_token: "token" }
-          },
-        },
-        async retrieve(_runId: string, params: { selects: string[] }) {
-          assert.deepEqual(params.selects, ["SHARE_URL"])
-          return { share_url: "https://smith.langchain.com/public/token/r" }
-        },
-      },
-    }),
-    async () => PROJECT_ID
-  )
-
-  const url = await client.shareRun(CHILD_ID, { id: CHILD_ID, trace_id: ROOT_ID })
-  assert.equal(url, "https://smith.langchain.com/public/token/r")
-  assert.deepEqual(shareCall, {
-    runId: CHILD_ID,
-    body: { session_id: PROJECT_ID, trace_id: ROOT_ID },
-  })
 })
 
 test("creates feedback with the run's project", async () => {

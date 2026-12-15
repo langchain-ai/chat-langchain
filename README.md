@@ -138,7 +138,7 @@ What MDA owns in this deployment:
   tokens across the configured regions.
 - **HTTP surface** — managed agent ingress plus same-origin frontend routes.
 - **LangSmith browser ops** — the frontend server verifies MDA thread access,
-  then proxies feedback and trace read/share without exposing `LANGSMITH_API_KEY`.
+  then proxies feedback and run summaries without exposing `LANGSMITH_API_KEY`.
 - **Docs MCP** — `tools/mcp.py` attaches the LangChain docs MCP tools.
 - **Thread titles** — generated in the browser (deterministic truncation).
 - **Checkpointer** — managed by the Managed Deep Agents runtime.

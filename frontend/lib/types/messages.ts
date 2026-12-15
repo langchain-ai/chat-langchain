@@ -37,7 +37,6 @@ export interface Message {
 
   // LangSmith tracing
   runId?: string
-  shareUrl?: string // Public LangSmith trace share URL
   usageMetadata?: UsageMetadata
 
   // User feedback
