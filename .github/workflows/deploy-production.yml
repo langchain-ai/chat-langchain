@@ -42,7 +42,7 @@ name: Deploy Production Agent
   workflow_dispatch:
     inputs:
       deployment_name:
-        description: LangSmith deployment name
+        description: LangSmith deployment name (lowercase letters, numbers, and hyphens)
         required: true
         default: chat-langchain-external
         type: string
@@ -178,7 +178,13 @@ jobs:
           fi
 
       - name: Deploy Managed Deep Agent
-        run: >
-          uv run mda deploy .
-          --name "${{ inputs.deployment_name }}"
-          --deployment-type prod
+        env:
+          DEPLOYMENT_NAME: ${{ inputs.deployment_name }}
+          LC_ALL: C
+        run: |
+          if [[ ! "$DEPLOYMENT_NAME" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
+            echo "Deployment name must use lowercase letters, numbers, or hyphens, and start and end with a letter or number." >&2
+            exit 1
+          fi
+
+          uv run mda deploy . --name "$DEPLOYMENT_NAME" --deployment-type prod
