@@ -12,7 +12,6 @@ export interface LangSmithCapabilityClient {
   readRun(runId: string): Promise<unknown>
   /** Returns token and cost totals for the LLM calls under `run`. */
   readRunUsage(run: JsonRecord): Promise<JsonRecord>
-  shareRun(runId: string, run: JsonRecord): Promise<string>
   createFeedback(
     runId: string,
     key: string,
@@ -228,8 +227,6 @@ const RUN_RESPONSE_FIELDS = [
   "status",
   "start_time",
   "end_time",
-  "url",
-  "metadata",
   "prompt_tokens",
   "completion_tokens",
   "total_tokens",
@@ -279,16 +276,12 @@ async function handleTraceCapability(
   threadId: string,
   client: LangSmithCapabilityClient
 ): Promise<JsonRecord> {
-  const action = body.action
-  if (action !== "read" && action !== "share") {
+  if (body.action !== "read") {
     throw new CapabilityError(403, "Action is not allowed")
   }
   const runId = requiredString(body.run_id, "run", 128)
   const run = await scopedRun(client, runId, threadId)
-  if (action === "read") {
-    return shapeRun({ ...run, ...(await client.readRunUsage(run)) })
-  }
-  return { url: await client.shareRun(runId, run) }
+  return shapeRun({ ...run, ...(await client.readRunUsage(run)) })
 }
 
 async function handleFeedbackCapability(

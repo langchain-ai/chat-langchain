@@ -10,7 +10,6 @@
  * - Thinking step visualization showing agent's reasoning process
  * - Subagent execution tracking with parallel execution support
  * - Usage metadata fetching from LangSmith (tokens and costs)
- * - Public share link generation with retry logic
  * - Stream interruption support
  * - SSR-safe implementation
  *
@@ -36,7 +35,7 @@ import {
   ensureMessageExists,
   updateMessageInList,
 } from "../../utils/chat"
-import { shareRun, readRun, type LangSmithAuth } from "../../api/langsmith"
+import { readRun, type LangSmithAuth } from "../../api/langsmith"
 import { mergeToolCalls, settleInterruptedMessages } from "../../utils/chat/presentation"
 import { decodeTextAttachment } from "../../utils/chat/content-helpers"
 
@@ -152,7 +151,7 @@ interface UseStreamHandlerReturn {
  * - Processing streamed chunks and updating message state
  * - Tracking tool calls and their outputs
  * - Visualizing thinking steps and subagent execution
- * - Fetching usage metadata and generating share links
+ * - Fetching usage metadata
  *
  * @param client - LangGraph SDK client instance
  * @param threadId - ID of the conversation thread
@@ -183,64 +182,6 @@ export function useStreamHandler({
   getSegmentAnonymousId,
   auth,
 }: UseStreamHandlerProps): UseStreamHandlerReturn {
-  /**
-   * Generates a public LangSmith trace URL.
-   *
-   * Implements light retry logic because run metadata may not be immediately available.
-   *
-   * @param runId - LangSmith run ID
-   * @param messageId - Message ID to update with trace URL
-   */
-  const generateShareLink = useCallback(
-    async (runId: string, messageId: string) => {
-      console.log("[TraceURL] Generating trace URL for runId:", runId, "messageId:", messageId)
-
-      try {
-        // Initial delay to let the server settle after stream completion
-        console.log("[TraceURL] Waiting 1s before first attempt...")
-        await new Promise((resolve) => setTimeout(resolve, RETRY_CONFIG.initialDelay))
-
-        for (let attempt = 0; attempt < RETRY_CONFIG.maxRetries; attempt++) {
-          if (attempt > 0) {
-            const delay = getBackoffDelay(attempt)
-            console.log(`[TraceURL] Retry attempt ${attempt + 1}/${RETRY_CONFIG.maxRetries}, waiting ${delay}ms...`)
-            await new Promise((resolve) => setTimeout(resolve, delay))
-          }
-
-          try {
-            console.log("[TraceURL] Calling shareRun API...")
-            const shareUrl = await shareRun(runId, threadId, auth)
-
-            if (shareUrl) {
-              console.log("[TraceURL] SUCCESS! Trace URL:", shareUrl)
-              setMessages((prev) =>
-                prev.map((m) => (m.id === messageId ? { ...m, shareUrl } : m))
-              )
-              return
-            }
-          } catch (error: any) {
-            const errorMessage = error?.message || ""
-            console.log("[TraceURL] Error on attempt", attempt + 1, ":", errorMessage)
-
-            if (isRetryableError(errorMessage) && attempt < RETRY_CONFIG.maxRetries - 1) {
-              console.log("[TraceURL] Retryable error, will retry...")
-              continue
-            }
-
-            throw error
-          }
-        }
-      } catch (error: any) {
-        const errorMessage = error?.message || ""
-        // Only log unexpected errors (retryable errors are expected during normal operation)
-        if (!isRetryableError(errorMessage)) {
-          console.error("[TraceURL] Error generating trace URL:", error)
-        }
-      }
-    },
-    [setMessages, auth, threadId]
-  )
-
   /**
    * Fetches usage metadata (tokens and costs) from LangSmith.
    * Implements exponential backoff retry logic as run data may not be immediately available.
@@ -277,9 +218,9 @@ export function useStreamHandler({
                   input_tokens: run.prompt_tokens || 0,
                   output_tokens: run.completion_tokens || 0,
                   total_tokens: totalTokens,
-                  input_cost: (run as any).prompt_cost != null ? Number((run as any).prompt_cost) : 0,
-                  output_cost: (run as any).completion_cost != null ? Number((run as any).completion_cost) : 0,
-                  total_cost: (run as any).total_cost != null ? Number((run as any).total_cost) : 0,
+                  input_cost: run.prompt_cost ?? 0,
+                  output_cost: run.completion_cost ?? 0,
+                  total_cost: run.total_cost ?? 0,
                 }
 
                 console.log("[UsageMetadata] SUCCESS! Setting usage metadata:", usageMetadata)
@@ -904,14 +845,13 @@ export function useStreamHandler({
       )
     })
 
-    // Fetch usage metadata and generate public share link if we have a runId
+    // Fetch usage metadata if we have a runId
     if (runId) {
       fetchUsageMetadata(runId, assistantMessageId)
-      generateShareLink(runId, assistantMessageId)
     }
 
     return { assistantContent, runId }
-  }, [client, threadId, setMessages, fetchUsageMetadata, generateShareLink, onRunCreated, userId, userEmail, userName, getSegmentAnonymousId])
+  }, [client, threadId, setMessages, fetchUsageMetadata, onRunCreated, userId, userEmail, userName, getSegmentAnonymousId])
 
   return { processStream }
 }

@@ -1,3 +1,4 @@
+import type { RunSummary } from "../../api/langsmith"
 import type { Message } from "../../types/messages.ts"
 import type { ImageAttachment } from "../../types/images.ts"
 import type { SubgraphOutput, ToolCall } from "../../types/tools.ts"
@@ -274,7 +275,6 @@ export function restoreThreadMessages(
         raw.thinkingDuration ?? metadata.thinking_duration
       ),
       runId: string(raw.run_id ?? raw.runId),
-      shareUrl: string(raw.shareUrl ?? metadata.share_url),
       usageMetadata: Object.keys(
         record(raw.usage_metadata ?? raw.usageMetadata)
       ).length
@@ -312,7 +312,6 @@ export function restoreThreadMessages(
         ],
         thinkingDuration: next.thinkingDuration ?? prior.thinkingDuration,
         runId: next.runId ?? prior.runId,
-        shareUrl: next.shareUrl ?? prior.shareUrl,
         usageMetadata: next.usageMetadata ?? prior.usageMetadata,
       })
     } else {
@@ -336,6 +335,37 @@ export function restoreThreadMessages(
       message.status === "interrupted"
     )
   )
+}
+
+export async function loadHistoryRunSummaries(
+  messages: Message[],
+  readRun: (runId: string) => Promise<RunSummary>
+) {
+  const updates = await Promise.all(
+    messages.map(async (message) => {
+      if (message.role !== "assistant" || !message.runId || message.usageMetadata) return null
+      try {
+        const run = await readRun(message.runId)
+        return {
+          messageId: message.id,
+          usageMetadata: {
+            input_tokens: run.prompt_tokens ?? 0,
+            output_tokens: run.completion_tokens ?? 0,
+            total_tokens: run.total_tokens ?? 0,
+            input_cost: run.prompt_cost ?? 0,
+            output_cost: run.completion_cost ?? 0,
+            total_cost: run.total_cost ?? 0,
+          },
+          thinkingDuration: run.end_time && run.start_time
+            ? new Date(run.end_time).getTime() - new Date(run.start_time).getTime()
+            : undefined,
+        }
+      } catch {
+        return null
+      }
+    })
+  )
+  return updates.filter((update) => update !== null)
 }
 
 /**
