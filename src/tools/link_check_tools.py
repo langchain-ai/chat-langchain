@@ -165,7 +165,7 @@ def _is_soft_404(content: str) -> bool:
 
 
 def _is_nxdomain(error: BaseException) -> bool:
-    """True when the failure is a definite 'this hostname does not exist' answer.
+    """Identify definite 'this hostname does not exist' answers.
 
     Temporary resolver failures (EAI_AGAIN) and refused or timed-out connections stay
     operational failures, so a flaky network never strips good links.
@@ -184,7 +184,7 @@ def _is_nxdomain(error: BaseException) -> bool:
 
 
 def _resolver_is_healthy() -> bool:
-    """A known-good host must resolve, otherwise a failed lookup proves nothing."""
+    """Check whether a known-good host resolves."""
     try:
         socket.getaddrinfo("docs.langchain.com", 443)
         return True
@@ -201,31 +201,77 @@ def _is_public_ip(address: str) -> bool:
         ip = ipaddress.ip_address(address)
     except ValueError:
         return False
-    if getattr(ip, "ipv4_mapped", None) is not None:
-        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.scope_id is not None or ip.is_site_local:
+            return False
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
     return ip.is_global and not ip.is_multicast and not ip.is_reserved
 
 
-async def _assert_public_destination(request: httpx.Request) -> None:
-    """Request hook: refuse loopback, private, link-local and metadata addresses.
-
-    Runs for every request, including each redirect hop, so a public page cannot bounce
-    the checker to an internal address. A failed lookup is left to the normal error path.
-    """
-    host = request.url.host
+async def _resolve_public_addresses(request: httpx.Request) -> list[str]:
+    """Resolve the request once and reject all answers if any address is non-public."""
+    host = request.url.raw_host.decode("ascii")
+    port = request.url.port
+    if port is None:
+        port = 443 if request.url.scheme == "https" else 80
     try:
-        ipaddress.ip_address(host)
-        addresses = [host]
+        addresses = [str(ipaddress.ip_address(host))]
     except ValueError:
         try:
-            records = await asyncio.get_running_loop().getaddrinfo(
-                host, request.url.port or 443, type=socket.SOCK_STREAM
-            )
-        except OSError:
-            return
+            async with asyncio.timeout(
+                request.extensions.get("timeout", {}).get("connect")
+            ):
+                records = await asyncio.get_running_loop().getaddrinfo(
+                    host, port, type=socket.SOCK_STREAM
+                )
+        except TimeoutError as exc:
+            raise httpx.ConnectTimeout("DNS lookup timed out", request=request) from exc
+        except OSError as exc:
+            raise httpx.ConnectError(str(exc), request=request) from exc
         addresses = [record[4][0] for record in records]
-    if not addresses or not all(_is_public_ip(a) for a in addresses):
+    if not addresses or not all(_is_public_ip(address) for address in addresses):
         raise BlockedDestination(host)
+    return list(dict.fromkeys(addresses))
+
+
+class _PublicAddressTransport(httpx.AsyncHTTPTransport):
+    """Dial validated IPs without changing the HTTP or TLS server identity."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            http2=False,
+            limits=httpx.Limits(max_connections=100, max_keepalive_connections=0),
+            trust_env=False,
+        )
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        """Pin each request, without pooling TLS sessions across named origins."""
+        if request.url.scheme not in ("http", "https"):
+            raise httpx.UnsupportedProtocol("Only HTTP and HTTPS are supported")
+        addresses = iter(await _resolve_public_addresses(request))
+        address = next(addresses)
+        headers = httpx.Headers(request.headers)
+        headers["Connection"] = "close"
+        extensions = {
+            **request.extensions,
+            "sni_hostname": request.url.raw_host.decode("ascii"),
+        }
+        while True:
+            pinned_request = httpx.Request(
+                request.method,
+                request.url.copy_with(host=address),
+                headers=headers,
+                stream=request.stream,
+                extensions=extensions,
+            )
+            try:
+                return await super().handle_async_request(pinned_request)
+            except httpx.ConnectError:
+                next_address = next(addresses, None)
+                if next_address is None:
+                    raise
+                address = next_address
 
 
 async def _check_single_url(
@@ -378,14 +424,20 @@ async def _check_single_url(
     return result
 
 
-async def _check_urls_async(urls: list[str], timeout: float) -> list[LinkCheckResult]:
-    """Check multiple URLs concurrently."""
-    async with httpx.AsyncClient(
+def _public_link_client() -> httpx.AsyncClient:
+    """Build a direct client with public-address pinning for every request."""
+    return httpx.AsyncClient(
         headers={"User-Agent": USER_AGENT},
         follow_redirects=True,
         max_redirects=MAX_REDIRECTS,
-        event_hooks={"request": [_assert_public_destination]},
-    ) as client:
+        transport=_PublicAddressTransport(),
+        trust_env=False,
+    )
+
+
+async def _check_urls_async(urls: list[str], timeout: float) -> list[LinkCheckResult]:
+    """Check multiple URLs concurrently."""
+    async with _public_link_client() as client:
         tasks = [_check_single_url(client, url, timeout) for url in urls]
         return list(await asyncio.gather(*tasks))
 
