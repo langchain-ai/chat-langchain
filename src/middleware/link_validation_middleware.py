@@ -7,7 +7,6 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
 
-import httpx
 from langchain.agents.middleware import AgentMiddleware, AgentState
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
 from langgraph.runtime import Runtime
@@ -15,11 +14,9 @@ from langgraph.runtime import Runtime
 from src.middleware.tool_retry_middleware import FILESYSTEM_TOOL
 from src.tools.anchor_tools import resolve_fragments
 from src.tools.link_check_tools import (
-    MAX_REDIRECTS,
-    USER_AGENT,
-    _assert_public_destination,
     _canonicalize_docs_url,
     _check_urls_async,
+    _public_link_client,
 )
 
 logger = logging.getLogger(__name__)
@@ -330,12 +327,7 @@ def _render_translation(text: str, labels: dict[str, str]) -> str:
 
 
 async def _resolve_fragments(urls: list[str], timeout: float) -> dict[str, str]:
-    async with httpx.AsyncClient(
-        headers={"User-Agent": USER_AGENT},
-        follow_redirects=True,
-        max_redirects=MAX_REDIRECTS,
-        event_hooks={"request": [_assert_public_destination]},
-    ) as client:
+    async with _public_link_client() as client:
         return await resolve_fragments(client, urls, timeout)
 
 
