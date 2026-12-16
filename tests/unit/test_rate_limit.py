@@ -141,6 +141,36 @@ class TestRunLimit(unittest.TestCase):
             self.assertEqual(getattr(cm.exception, "status_code", None), 422)
 
 
+class TestCronLimit(unittest.TestCase):
+    def setUp(self):
+        rate_limit.install_run_limit()
+
+    def _authorize(self, user, action):
+        ctx = SimpleNamespace(user=user, resource="crons", action=action, permissions=[])
+        return asyncio.run(ia._scope_crons(ctx, {}))
+
+    def test_limited_users_cannot_create_update_or_search_crons(self):
+        for identity in ("guest:abc", "signed-in-user"):
+            user = SimpleNamespace(
+                mda_user_id=identity, identity=identity, permissions=[]
+            )
+            for action in ("create", "update", "search"):
+                with self.subTest(identity=identity, action=action):
+                    with self.assertRaises(Exception) as cm:
+                        self._authorize(user, action)
+                    self.assertEqual(getattr(cm.exception, "status_code", None), 403)
+                    self.assertEqual(
+                        getattr(cm.exception, "detail", None),
+                        "Scheduled runs are not available for public users.",
+                    )
+
+    def test_studio_can_search_and_delete_crons(self):
+        user = SimpleNamespace(kind="StudioUser", identity="operator", permissions=[])
+        for action in ("search", "delete"):
+            with self.subTest(action=action):
+                self.assertIsNone(self._authorize(user, action))
+
+
 class TestMintLimit(unittest.TestCase):
     def test_mint_429_after_cap(self):
         import guest_auth
