@@ -5,14 +5,16 @@ import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.runtime import Runtime
+from openai import AuthenticationError, PermissionDeniedError
 
 os.environ["USE_LOCAL_PROMPTS"] = "1"
 
-from src.middleware import guardrails_middleware as guardrails_module
-from src.middleware.guardrails_middleware import (
+from src.middleware import guardrails_middleware as guardrails_module  # noqa: E402
+from src.middleware.guardrails_middleware import (  # noqa: E402
     GuardrailsClassificationError,
     GuardrailsMiddleware,
 )
@@ -87,14 +89,49 @@ def test_guardrails_raises_after_all_models_exhaust_retries(monkeypatch):
     assert fallback.calls == 2
 
 
-def test_guardrails_all_failed_classification_allows_main_agent(monkeypatch):
+@pytest.mark.parametrize(
+    ("status", "error_type"), [(401, AuthenticationError), (403, PermissionDeniedError)]
+)
+def test_guardrails_bounds_fallback_until_auth_cooldown_expires(
+    monkeypatch, status, error_type
+):
+    now = 100
+    monkeypatch.setattr(
+        guardrails_module, "time", SimpleNamespace(monotonic=lambda: now)
+    )
+    error = error_type(
+        "Access rejected",
+        response=httpx.Response(
+            status, request=httpx.Request("POST", "https://example.com")
+        ),
+        body=None,
+    )
+    primary = FakeStructuredModel([error, {"decision": "ALLOWED"}])
+    fallback = FakeStructuredModel([TimeoutError(), TimeoutError()])
+    middleware = _middleware_with_models(("primary", primary), ("fallback", fallback))
+    messages = [HumanMessage(content="How do agents work?")]
+
+    for _ in range(2):
+        with pytest.raises(GuardrailsClassificationError) as failure:
+            asyncio.run(middleware._classify_query(messages))
+        assert isinstance(failure.value.__cause__, TimeoutError)
+
+    assert primary.calls == 1
+    assert fallback.calls == 2
+
+    now += guardrails_module._AUTH_COOLDOWN_SECONDS
+    assert asyncio.run(middleware._classify_query(messages))["decision"] == "ALLOWED"
+    assert primary.calls == 2
+    assert fallback.calls == 2
+
+
+def test_guardrails_all_failed_classification_allows_main_agent(monkeypatch, caplog):
     """If guardrails classification fully fails, the main agent should continue."""
-    middleware = _middleware_with_models()
-
-    async def _raise_classification_error(messages):  # noqa: ARG001
-        raise GuardrailsClassificationError("all models failed")
-
-    monkeypatch.setattr(middleware, "_classify_query", _raise_classification_error)
+    middleware = _middleware_with_models(
+        ("primary", FakeStructuredModel([TimeoutError()] * 3))
+    )
+    run_tree = SimpleNamespace(metadata={})
+    monkeypatch.setattr(guardrails_module.ls, "get_current_run_tree", lambda: run_tree)
 
     result = asyncio.run(
         middleware.abefore_agent(
@@ -104,6 +141,13 @@ def test_guardrails_all_failed_classification_allows_main_agent(monkeypatch):
     )
 
     assert result == {"off_topic_query": False}
+    assert run_tree.metadata["guardrails_result"] == "FAILED_OPEN"
+    assert run_tree.metadata["guardrails_failure_class"] == "TimeoutError"
+    assert any(
+        record.levelname == "ERROR"
+        and record.message.startswith("Guardrails classification failed open")
+        for record in caplog.records
+    )
 
 
 @pytest.mark.parametrize("decision", ["ALLOW", "ALLOWED", " allow ", " allowed "])

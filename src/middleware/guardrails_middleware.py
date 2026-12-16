@@ -43,6 +43,7 @@ GUARDRAILS_DATASET_NAME = "Chat-LangChain-Guardrails-Samples"
 ALLOWED_SAMPLE_RATE = 0.01  # 1% of allowed queries go to dataset
 GUARDRAILS_MAX_RETRIES = 2
 GUARDRAILS_TIMEOUT_SECONDS = 10
+_AUTH_COOLDOWN_SECONDS = 60
 _USE_LOCAL_PROMPTS = os.getenv("USE_LOCAL_PROMPTS", "").lower() in {
     "1",
     "true",
@@ -149,6 +150,14 @@ class GuardrailsDecision(TypedDict):
     explanation: str
 
 
+class GuardrailsFailure(TypedDict):
+    """Metadata for a query allowed after classification failed."""
+
+    decision: Literal["FAILED_OPEN"]
+    explanation: str
+    failure_class: str | None
+
+
 def _normalize_decision(result: dict) -> GuardrailsDecision:
     """Normalize recognized classifier decisions and reject invalid values."""
     decision = result.get("decision")
@@ -172,7 +181,10 @@ def _normalize_decision(result: dict) -> GuardrailsDecision:
 class GuardrailsClassificationError(Exception):
     """Raised when guardrails classification fails after retries."""
 
-    pass
+    def __init__(self, message: str, *, failure_class: str | None = None):
+        """Keep a cached failure class when no provider was invoked."""
+        self.failure_class = failure_class
+        super().__init__(message)
 
 
 class GuardrailsState(AgentState):
@@ -470,12 +482,18 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
 
     async def _decide_concurrently(
         self, state: GuardrailsState
-    ) -> tuple[dict[str, Any] | None, GuardrailsDecision | None]:
+    ) -> tuple[dict[str, Any] | None, GuardrailsDecision | GuardrailsFailure | None]:
         """Keep classification and its metadata inside an open trace span."""
         with ls.trace("GuardrailsClassifier", run_type="chain") as run:
             verdict = await self._decide(state)
-            decision: GuardrailsDecision | None = None
-            if "guardrails_result" in run.metadata:
+            decision: GuardrailsDecision | GuardrailsFailure | None = None
+            if run.metadata.get("guardrails_result") == "FAILED_OPEN":
+                decision = {
+                    "decision": "FAILED_OPEN",
+                    "explanation": run.metadata["guardrails_explanation"],
+                    "failure_class": run.metadata.get("guardrails_failure_class"),
+                }
+            elif "guardrails_result" in run.metadata:
                 decision = {
                     "decision": run.metadata["guardrails_result"],
                     "explanation": run.metadata["guardrails_explanation"],
@@ -505,8 +523,21 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
         # while zero-tolerance bullets override the default ALLOW.
         try:
             guardrails_decision = await self._classify_query(messages)
-        except GuardrailsClassificationError:
-            logger.error("Guardrails check failed after retries; allowing query.")
+        except GuardrailsClassificationError as e:
+            failure_class = (
+                type(e.__cause__).__name__ if e.__cause__ else e.failure_class
+            )
+            self._track_decision_metadata(
+                {
+                    "decision": "FAILED_OPEN",
+                    "explanation": "Guardrails classification unavailable.",
+                    "failure_class": failure_class,
+                }
+            )
+            logger.error(
+                "Guardrails classification failed open (failure_class=%s)",
+                failure_class,
+            )
             return {"off_topic_query": False}
 
         decision = guardrails_decision["decision"]
@@ -722,11 +753,27 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
         ]
 
         last_exception: Exception | None = None
+        skipped_failure_class: str | None = None
+        bounded_fallback = False
+        cooldowns: dict[str, tuple[float, str]] | None = getattr(
+            self, "_classifier_auth_cooldowns", None
+        )
+        if cooldowns is None:
+            cooldowns = self._classifier_auth_cooldowns = {}
 
         for model_index, (model_name, llm) in enumerate(self.classifier_llms):
+            cooldown = cooldowns.get(model_name)
+            if cooldown is not None:
+                expires, failure_class = cooldown
+                if time.monotonic() < expires:
+                    bounded_fallback = True
+                    skipped_failure_class = failure_class
+                    continue
+                cooldowns.pop(model_name, None)
             structured_llm = llm.with_structured_output(GuardrailsDecision)
+            max_attempts = 1 if bounded_fallback else GUARDRAILS_MAX_RETRIES + 1
 
-            for attempt in range(GUARDRAILS_MAX_RETRIES + 1):
+            for attempt in range(max_attempts):
                 try:
                     result: Any = await asyncio.wait_for(
                         structured_llm.ainvoke(
@@ -743,12 +790,29 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
                     return result
                 except Exception as e:
                     last_exception = e
-                    if attempt < GUARDRAILS_MAX_RETRIES:
+                    if (
+                        getattr(e, "status_code", None) in (401, 403)
+                        or getattr(e, "code", None) in (401, 403)
+                        or getattr(getattr(e, "response", None), "status_code", None)
+                        in (401, 403)
+                    ):
+                        cooldowns[model_name] = (
+                            time.monotonic() + _AUTH_COOLDOWN_SECONDS,
+                            type(e).__name__,
+                        )
+                        bounded_fallback = True
+                        logger.warning(
+                            "Guardrails classifier %s rejected authentication or permission: %s",
+                            model_name,
+                            type(e).__name__,
+                        )
+                        break
+                    if attempt + 1 < max_attempts:
                         logger.warning(
                             "Guardrails classification failed with %s attempt %s/%s: %s. Retrying...",
                             model_name,
                             attempt + 1,
-                            GUARDRAILS_MAX_RETRIES + 1,
+                            max_attempts,
                             e,
                         )
                         continue
@@ -758,7 +822,7 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
                         logger.error(
                             "Guardrails classification failed with %s after %s attempts: %s. Falling back to %s.",
                             model_name,
-                            GUARDRAILS_MAX_RETRIES + 1,
+                            max_attempts,
                             e,
                             next_model,
                         )
@@ -766,21 +830,28 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
                         logger.error(
                             "Guardrails classification failed with %s after %s attempts: %s",
                             model_name,
-                            GUARDRAILS_MAX_RETRIES + 1,
+                            max_attempts,
                             e,
                         )
 
         raise GuardrailsClassificationError(
-            f"Guardrails classification failed after retries: {last_exception}"
-        )
+            f"Guardrails classification failed: {last_exception or skipped_failure_class}",
+            failure_class=skipped_failure_class,
+        ) from last_exception
 
-    def _track_decision_metadata(self, decision: GuardrailsDecision) -> None:
+    def _track_decision_metadata(
+        self, decision: GuardrailsDecision | GuardrailsFailure
+    ) -> None:
         """Add guardrails decision to LangSmith run metadata."""
         try:
             run_tree = ls.get_current_run_tree()
             if run_tree:
                 run_tree.metadata["guardrails_result"] = decision["decision"]
                 run_tree.metadata["guardrails_explanation"] = decision["explanation"]
+                if decision["decision"] == "FAILED_OPEN" and decision["failure_class"]:
+                    run_tree.metadata["guardrails_failure_class"] = decision[
+                        "failure_class"
+                    ]
         except Exception:
             pass  # Silently ignore if run tree is not available
 
