@@ -158,6 +158,7 @@ def _is_limited_user(user: Any) -> bool:
 
 
 _ORIGINAL_SCOPE_THREADS = _ia._scope_threads
+_ORIGINAL_SCOPE_CRONS = _ia._scope_crons
 _INSTALLED = False
 
 _DOCS_GRAPH = "docs-agent"
@@ -262,14 +263,21 @@ async def _limited_scope_threads(ctx: Any, value: Any) -> Any:
     return result
 
 
-def install_run_limit() -> None:
-    """Swap in the rate-limited threads handler before ``build_managed_auth`` runs.
+async def _limited_scope_crons(ctx: Any, value: Any) -> Any:
+    if ctx.action in {"create", "update", "search"} and _is_limited_user(ctx.user):
+        raise _ia._http_exception(
+            _ia.ManagedAuthError(
+                403, "Scheduled runs are not available for public users."
+            )
+        )
+    return await _ORIGINAL_SCOPE_CRONS(ctx, value)
 
-    The generated auth module imports ``identity`` (which calls this) and then
-    calls ``build_managed_auth``, which registers ``_scope_threads`` by name.
-    """
+
+def install_run_limit() -> None:
+    """Install the thread and cron guards before ``build_managed_auth`` runs."""
     global _INSTALLED
     if _INSTALLED:
         return
     _ia._scope_threads = _limited_scope_threads
+    _ia._scope_crons = _limited_scope_crons
     _INSTALLED = True
