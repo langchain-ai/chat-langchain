@@ -5,9 +5,11 @@ import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.runtime import Runtime
+from openai import AuthenticationError, PermissionDeniedError
 
 os.environ["USE_LOCAL_PROMPTS"] = "1"
 
@@ -87,23 +89,108 @@ def test_guardrails_raises_after_all_models_exhaust_retries(monkeypatch):
     assert fallback.calls == 2
 
 
-def test_guardrails_all_failed_classification_allows_main_agent(monkeypatch):
-    """If guardrails classification fully fails, the main agent should continue."""
-    middleware = _middleware_with_models()
+@pytest.mark.parametrize(
+    ("error_type", "status", "message"),
+    [
+        (AuthenticationError, 401, "invalid credential"),
+        (PermissionDeniedError, 403, "permission denied"),
+        (httpx.HTTPStatusError, 401, "unauthorized"),
+        (httpx.HTTPStatusError, 403, "forbidden"),
+        (ValueError, 400, "API_KEY_INVALID"),
+    ],
+)
+def test_guardrails_auth_failures_skip_primary_retries(error_type, status, message):
+    request = httpx.Request("POST", "https://example.com")
+    response = httpx.Response(status, request=request)
+    if error_type is httpx.HTTPStatusError:
+        error = error_type(message, request=request, response=response)
+    elif error_type is ValueError:
+        error = error_type(message)
+    else:
+        error = error_type(message, response=response, body=None)
 
-    async def _raise_classification_error(messages):  # noqa: ARG001
-        raise GuardrailsClassificationError("all models failed")
+    primary = FakeStructuredModel([error, {"decision": "BLOCKED"}])
+    fallback = FakeStructuredModel([{"decision": "ALLOWED"}])
+    middleware = _middleware_with_models(("primary", primary), ("fallback", fallback))
 
-    monkeypatch.setattr(middleware, "_classify_query", _raise_classification_error)
+    result = asyncio.run(middleware._classify_query([HumanMessage(content="question")]))
 
-    result = asyncio.run(
-        middleware.abefore_agent(
-            {"messages": [HumanMessage(content="How do agents work?")]},
-            Runtime(context=None),
-        )
+    assert result["decision"] == "ALLOWED"
+    assert primary.calls == fallback.calls == 1
+
+
+def test_guardrails_deadline_is_shared_across_models(monkeypatch):
+    monkeypatch.setattr(
+        guardrails_module, "GUARDRAILS_CLASSIFICATION_DEADLINE_SECONDS", 0.2
+    )
+    monkeypatch.setattr(guardrails_module, "GUARDRAILS_MAX_RETRIES", 0)
+    started = []
+
+    class SlowModel:
+        def __init__(self, delay):
+            self.delay = delay
+
+        def with_structured_output(self, schema):
+            return self
+
+        async def ainvoke(self, prompt, config=None):
+            started.append(self)
+            await asyncio.sleep(self.delay)
+            raise RuntimeError("unavailable")
+
+    primary = SlowModel(0.1)
+    fallback = SlowModel(0.15)
+    middleware = _middleware_with_models(("primary", primary), ("fallback", fallback))
+
+    with pytest.raises(
+        GuardrailsClassificationError, match="deadline expired"
+    ) as error:
+        asyncio.run(middleware._classify_query([HumanMessage(content="question")]))
+
+    assert isinstance(error.value.__cause__, TimeoutError)
+    assert started == [primary, fallback]
+
+
+def test_guardrails_hanging_classifier_expires_without_retrying(monkeypatch):
+    monkeypatch.setattr(
+        guardrails_module, "GUARDRAILS_CLASSIFICATION_DEADLINE_SECONDS", 0.02
+    )
+    started = []
+
+    class HangingModel:
+        def with_structured_output(self, schema):
+            return self
+
+        async def ainvoke(self, prompt, config=None):
+            started.append(self)
+            await asyncio.Future()
+
+    primary = HangingModel()
+    middleware = _middleware_with_models(
+        ("primary", primary), ("fallback", HangingModel())
     )
 
-    assert result == {"off_topic_query": False}
+    async def classify():
+        return await asyncio.wait_for(
+            middleware._classify_query([HumanMessage(content="question")]), timeout=1
+        )
+
+    with pytest.raises(GuardrailsClassificationError, match="deadline expired"):
+        asyncio.run(classify())
+
+    assert started == [primary]
+
+
+def test_configured_classifiers_disable_provider_retries(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "dummy")
+    monkeypatch.setenv("GOOGLE_API_KEY", "dummy")
+    middleware = GuardrailsMiddleware(
+        model="openai:gpt-5.4-nano", fallback_model="google_genai:gemini-3.5-flash-lite"
+    )
+
+    (_, openai), (_, google) = middleware.classifier_llms
+    assert openai.root_async_client.max_retries == 0
+    assert google.max_retries == 1
 
 
 @pytest.mark.parametrize("decision", ["ALLOW", "ALLOWED", " allow ", " allowed "])
@@ -192,7 +279,9 @@ def test_invalid_guardrails_decisions_exhaust_classification(monkeypatch):
     fallback = FakeStructuredModel([{"decision": "UNKNOWN"}] * 2)
     middleware = _middleware_with_models(("primary", primary), ("fallback", fallback))
 
-    with pytest.raises(GuardrailsClassificationError, match="Unrecognized"):
+    with pytest.raises(
+        GuardrailsClassificationError, match="All classifier models failed"
+    ):
         asyncio.run(
             middleware._classify_query([HumanMessage(content="How do agents work?")])
         )

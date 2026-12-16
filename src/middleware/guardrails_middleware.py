@@ -5,7 +5,7 @@ import logging
 import os
 import random
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Literal
 
 import langsmith as ls
@@ -23,6 +23,7 @@ from langchain_core.runnables.config import var_child_runnable_config
 from langchain_core.tools import BaseTool
 from langgraph.runtime import Runtime
 from langsmith import Client
+from openai import AuthenticationError, PermissionDeniedError
 from typing_extensions import NotRequired, TypedDict
 
 from src.middleware.legal_handoff_middleware import filter_legal_messages
@@ -42,6 +43,10 @@ logger = logging.getLogger(__name__)
 GUARDRAILS_DATASET_NAME = "Chat-LangChain-Guardrails-Samples"
 ALLOWED_SAMPLE_RATE = 0.01  # 1% of allowed queries go to dataset
 GUARDRAILS_MAX_RETRIES = 2
+GUARDRAILS_CLASSIFICATION_DEADLINE_SECONDS = 6
+_CLASSIFIER_UNAVAILABLE_MESSAGE = (
+    "I can’t check your request right now. Please try again shortly."
+)
 GUARDRAILS_TIMEOUT_SECONDS = 10
 _USE_LOCAL_PROMPTS = os.getenv("USE_LOCAL_PROMPTS", "").lower() in {
     "1",
@@ -175,6 +180,24 @@ class GuardrailsClassificationError(Exception):
     pass
 
 
+def _is_classifier_auth_failure(exc: Exception) -> bool:
+    """Recognize authentication and permission failures from classifier providers."""
+    error: BaseException | None = exc
+    while error is not None:
+        status_code = getattr(error, "status_code", None)
+        if status_code is None:
+            status_code = getattr(getattr(error, "response", None), "status_code", None)
+        if (
+            isinstance(error, (AuthenticationError, PermissionDeniedError))
+            or status_code in (401, 403)
+            or getattr(error, "code", None) in (401, 403)
+            or "API_KEY_INVALID" in str(error)
+        ):
+            return True
+        error = error.__cause__
+    return False
+
+
 class GuardrailsState(AgentState):
     """Extended state schema with off-topic flag."""
 
@@ -213,11 +236,7 @@ _MAX_CLASSIFY_CHARS = 10_000
 
 
 def _shorten_for_classification(content: Any) -> Any:
-    """Keep very long inputs inside the classifier's token limit without losing the end.
-
-    A huge message used to make the classifier call fail, and the fail-open path then
-    let it through unchecked. Keep the start and the end, where instructions usually sit.
-    """
+    """Keep very long inputs inside the classifier's token limit without losing the end."""
 
     def clip(text: str) -> str:
         if len(text) <= _MAX_CLASSIFY_CHARS:
@@ -261,11 +280,11 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
 
             fallback_model = DEFAULT_MODEL.id
 
-        self.llm = init_chat_model(model=model, temperature=0)
+        self.llm = self._init_classifier_model(model)
         self.classifier_llms = [(model, self.llm)]
         if fallback_model != model:
             self.classifier_llms.append(
-                (fallback_model, init_chat_model(model=fallback_model, temperature=0))
+                (fallback_model, self._init_classifier_model(fallback_model))
             )
         self.block_off_topic = block_off_topic
         # Run the classifier alongside the first model call instead of before it.
@@ -278,6 +297,16 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
         logger.info(
             "GuardrailsMiddleware initialized with model chain: %s",
             " -> ".join(model_name for model_name, _ in self.classifier_llms),
+        )
+
+    @staticmethod
+    def _init_classifier_model(model: str):
+        """Initialize a classifier with a single provider attempt."""
+        # Google counts total attempts, including the initial request.
+        return init_chat_model(
+            model=model,
+            temperature=0,
+            max_retries=1 if model.startswith("google_genai:") else 0,
         )
 
     async def _add_to_dataset(
@@ -394,9 +423,9 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
             verdict, decision = await verdict_task
             if decision is not None:
                 self._track_decision_metadata(decision)
-        except Exception:
-            logger.exception("Guardrails check failed; allowing query.")
-            verdict = None
+        except BaseException:
+            model_task.cancel()
+            raise
 
         if verdict and verdict.get("jump_to") == "end":
             model_task.cancel()
@@ -470,11 +499,11 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
 
     async def _decide_concurrently(
         self, state: GuardrailsState
-    ) -> tuple[dict[str, Any] | None, GuardrailsDecision | None]:
+    ) -> tuple[dict[str, Any] | None, dict[str, str] | None]:
         """Keep classification and its metadata inside an open trace span."""
         with ls.trace("GuardrailsClassifier", run_type="chain") as run:
             verdict = await self._decide(state)
-            decision: GuardrailsDecision | None = None
+            decision: dict[str, str] | None = None
             if "guardrails_result" in run.metadata:
                 decision = {
                     "decision": run.metadata["guardrails_result"],
@@ -505,9 +534,17 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
         # while zero-tolerance bullets override the default ALLOW.
         try:
             guardrails_decision = await self._classify_query(messages)
-        except GuardrailsClassificationError:
-            logger.error("Guardrails check failed after retries; allowing query.")
-            return {"off_topic_query": False}
+        except GuardrailsClassificationError as exc:
+            explanation = str(exc)
+            self._track_decision_metadata(
+                {"decision": "ERROR", "explanation": explanation}
+            )
+            logger.error("Guardrails classification unavailable: %s", explanation)
+            return {
+                "messages": [AIMessage(content=_CLASSIFIER_UNAVAILABLE_MESSAGE)],
+                "off_topic_query": False,
+                "jump_to": "end",
+            }
 
         decision = guardrails_decision["decision"]
         explanation = guardrails_decision["explanation"]
@@ -721,18 +758,23 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
             ),
         ]
 
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + GUARDRAILS_CLASSIFICATION_DEADLINE_SECONDS
         last_exception: Exception | None = None
 
         for model_index, (model_name, llm) in enumerate(self.classifier_llms):
             structured_llm = llm.with_structured_output(GuardrailsDecision)
 
             for attempt in range(GUARDRAILS_MAX_RETRIES + 1):
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
                 try:
                     result: Any = await asyncio.wait_for(
                         structured_llm.ainvoke(
                             prompt, config={"callbacks": [], "tags": ["guardrails"]}
                         ),
-                        timeout=GUARDRAILS_TIMEOUT_SECONDS,
+                        timeout=remaining,
                     )
                     result = _normalize_decision(result)
                     if model_index > 0:
@@ -741,40 +783,38 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
                             model_name,
                         )
                     return result
-                except Exception as e:
-                    last_exception = e
-                    if attempt < GUARDRAILS_MAX_RETRIES:
-                        logger.warning(
-                            "Guardrails classification failed with %s attempt %s/%s: %s. Retrying...",
-                            model_name,
-                            attempt + 1,
-                            GUARDRAILS_MAX_RETRIES + 1,
-                            e,
-                        )
-                        continue
+                except Exception as exc:
+                    last_exception = exc
+                    if loop.time() >= deadline:
+                        break
+                    if (
+                        _is_classifier_auth_failure(exc)
+                        or attempt == GUARDRAILS_MAX_RETRIES
+                    ):
+                        if model_index < len(self.classifier_llms) - 1:
+                            logger.warning(
+                                "Guardrails classifier %s failed, trying fallback.",
+                                model_name,
+                            )
+                        break
+                    logger.warning(
+                        "Guardrails classifier %s failed on attempt %s/%s (%s), retrying.",
+                        model_name,
+                        attempt + 1,
+                        GUARDRAILS_MAX_RETRIES + 1,
+                        type(exc).__name__,
+                    )
 
-                    if model_index < len(self.classifier_llms) - 1:
-                        next_model = self.classifier_llms[model_index + 1][0]
-                        logger.error(
-                            "Guardrails classification failed with %s after %s attempts: %s. Falling back to %s.",
-                            model_name,
-                            GUARDRAILS_MAX_RETRIES + 1,
-                            e,
-                            next_model,
-                        )
-                    else:
-                        logger.error(
-                            "Guardrails classification failed with %s after %s attempts: %s",
-                            model_name,
-                            GUARDRAILS_MAX_RETRIES + 1,
-                            e,
-                        )
+            if loop.time() >= deadline:
+                raise GuardrailsClassificationError(
+                    "Classifier deadline expired."
+                ) from last_exception
 
         raise GuardrailsClassificationError(
-            f"Guardrails classification failed after retries: {last_exception}"
-        )
+            "All classifier models failed."
+        ) from last_exception
 
-    def _track_decision_metadata(self, decision: GuardrailsDecision) -> None:
+    def _track_decision_metadata(self, decision: Mapping[str, object]) -> None:
         """Add guardrails decision to LangSmith run metadata."""
         try:
             run_tree = ls.get_current_run_tree()
