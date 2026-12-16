@@ -223,3 +223,48 @@ def test_decision_metadata_persisted_on_open_spans(monkeypatch, decision, concur
         metadata = persisted[run.id]["extra"]["metadata"]
         assert metadata["guardrails_result"] == decision
         assert metadata["guardrails_explanation"] == explanation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("concurrent", [True, False])
+async def test_classification_deadline_does_not_wait_for_cleanup(
+    monkeypatch, concurrent
+):
+    from src.middleware import guardrails_middleware as guardrails_module
+
+    middleware = _middleware(None)
+    del middleware._decide
+    middleware.concurrent = concurrent
+    monkeypatch.setattr(guardrails_module, "GUARDRAILS_CLASSIFICATION_DEADLINE", 0.02)
+    release_cleanup = asyncio.Event()
+    cleaned_up = asyncio.Event()
+
+    async def classify(messages):
+        try:
+            await asyncio.Future()
+        finally:
+            await release_cleanup.wait()
+            cleaned_up.set()
+
+    monkeypatch.setattr(middleware, "_classify_query", classify)
+    messages = [HumanMessage(content="query", id="timeout-turn")]
+    response = ModelResponse(result=[AIMessage(content="model answer")])
+
+    async def handler(request):
+        return response
+
+    async def run():
+        before = await middleware.abefore_agent(
+            {"messages": messages}, Runtime(context=None)
+        )
+        if concurrent:
+            return await middleware.awrap_model_call(_request(messages), handler)
+        return before
+
+    try:
+        result = await asyncio.wait_for(run(), timeout=1)
+        assert not cleaned_up.is_set()
+        assert result == (response if concurrent else {"off_topic_query": False})
+    finally:
+        release_cleanup.set()
+    await asyncio.wait_for(cleaned_up.wait(), timeout=1)

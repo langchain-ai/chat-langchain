@@ -43,6 +43,7 @@ GUARDRAILS_DATASET_NAME = "Chat-LangChain-Guardrails-Samples"
 ALLOWED_SAMPLE_RATE = 0.01  # 1% of allowed queries go to dataset
 GUARDRAILS_MAX_RETRIES = 2
 GUARDRAILS_TIMEOUT_SECONDS = 10
+GUARDRAILS_CLASSIFICATION_DEADLINE = 6
 _USE_LOCAL_PROMPTS = os.getenv("USE_LOCAL_PROMPTS", "").lower() in {
     "1",
     "true",
@@ -167,6 +168,11 @@ def _normalize_decision(result: dict) -> GuardrailsDecision:
         "decision": canonical_decision,
         "explanation": result.get("explanation", ""),
     }
+
+
+def _consume_classifier_result(task: asyncio.Task[GuardrailsDecision]) -> None:
+    if not task.cancelled():
+        task.exception()
 
 
 class GuardrailsClassificationError(Exception):
@@ -503,11 +509,25 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
         # social-pressure). The prompt's lenient follow-up rules keep legit
         # mid-conversation follow-ups ("show in Python", "3rd one") ALLOWED,
         # while zero-tolerance bullets override the default ALLOW.
+        classifier = asyncio.create_task(self._classify_query(messages))
+        # Provider cancellation cleanup can outlast the verdict deadline.
         try:
-            guardrails_decision = await self._classify_query(messages)
+            done, _ = await asyncio.wait(
+                {classifier}, timeout=GUARDRAILS_CLASSIFICATION_DEADLINE
+            )
+            if not done:
+                logger.warning(
+                    "Guardrails classification deadline expired; allowing query."
+                )
+                return {"off_topic_query": False}
+            guardrails_decision = classifier.result()
         except GuardrailsClassificationError:
             logger.error("Guardrails check failed after retries; allowing query.")
             return {"off_topic_query": False}
+        finally:
+            if not classifier.done():
+                classifier.cancel()
+                classifier.add_done_callback(_consume_classifier_result)
 
         decision = guardrails_decision["decision"]
         explanation = guardrails_decision["explanation"]
@@ -728,11 +748,8 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
 
             for attempt in range(GUARDRAILS_MAX_RETRIES + 1):
                 try:
-                    result: Any = await asyncio.wait_for(
-                        structured_llm.ainvoke(
-                            prompt, config={"callbacks": [], "tags": ["guardrails"]}
-                        ),
-                        timeout=GUARDRAILS_TIMEOUT_SECONDS,
+                    result: Any = await structured_llm.ainvoke(
+                        prompt, config={"callbacks": [], "tags": ["guardrails"]}
                     )
                     result = _normalize_decision(result)
                     if model_index > 0:
@@ -743,7 +760,13 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
                     return result
                 except Exception as e:
                     last_exception = e
-                    if attempt < GUARDRAILS_MAX_RETRIES:
+                    error_code = getattr(e, "code", None)
+                    status = getattr(e, "status_code", None) or error_code
+                    definitive_failure = status in (401, 403) or error_code in (
+                        "insufficient_quota",
+                        "billing_hard_limit_reached",
+                    )
+                    if not definitive_failure and attempt < GUARDRAILS_MAX_RETRIES:
                         logger.warning(
                             "Guardrails classification failed with %s attempt %s/%s: %s. Retrying...",
                             model_name,
@@ -758,7 +781,7 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
                         logger.error(
                             "Guardrails classification failed with %s after %s attempts: %s. Falling back to %s.",
                             model_name,
-                            GUARDRAILS_MAX_RETRIES + 1,
+                            attempt + 1,
                             e,
                             next_model,
                         )
@@ -766,9 +789,10 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
                         logger.error(
                             "Guardrails classification failed with %s after %s attempts: %s",
                             model_name,
-                            GUARDRAILS_MAX_RETRIES + 1,
+                            attempt + 1,
                             e,
                         )
+                    break
 
         raise GuardrailsClassificationError(
             f"Guardrails classification failed after retries: {last_exception}"

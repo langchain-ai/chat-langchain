@@ -242,3 +242,22 @@ def test_guardrails_does_not_classify_summary_as_current_query():
     )
 
     assert result["decision"] == "ALLOWED"
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [(401, "invalid_api_key"), (403, None), (429, "insufficient_quota")],
+)
+def test_definitive_classifier_error_uses_fallback(status, code):
+    error = RuntimeError("provider rejected classifier call")
+    error.status_code = status
+    error.code = code
+    primary = FakeStructuredModel([error, {"decision": "BLOCKED"}])
+    fallback = FakeStructuredModel([{"decision": "ALLOWED"}])
+    middleware = _middleware_with_models(("primary", primary), ("fallback", fallback))
+
+    result = asyncio.run(
+        middleware._classify_query([HumanMessage(content="How do agents work?")])
+    )
+
+    assert result["decision"] == "ALLOWED"
