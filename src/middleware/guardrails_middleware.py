@@ -43,6 +43,7 @@ GUARDRAILS_DATASET_NAME = "Chat-LangChain-Guardrails-Samples"
 ALLOWED_SAMPLE_RATE = 0.01  # 1% of allowed queries go to dataset
 GUARDRAILS_MAX_RETRIES = 2
 GUARDRAILS_TIMEOUT_SECONDS = 10
+_CLASSIFICATION_BUDGET_SECONDS = 12
 _USE_LOCAL_PROMPTS = os.getenv("USE_LOCAL_PROMPTS", "").lower() in {
     "1",
     "true",
@@ -173,6 +174,16 @@ class GuardrailsClassificationError(Exception):
     """Raised when guardrails classification fails after retries."""
 
     pass
+
+
+def _is_permanent_client_error(error: Exception) -> bool:
+    """Identify client rejections that another attempt cannot resolve."""
+    status = getattr(error, "status_code", None)
+    if not isinstance(status, int):
+        status = getattr(getattr(error, "response", None), "status_code", None)
+    if isinstance(status, int):
+        return 400 <= status < 500 and status not in (408, 429)
+    return type(error).__name__ in {"BadRequestError", "OpenAIInvalidRequestError"}
 
 
 class GuardrailsState(AgentState):
@@ -721,18 +732,24 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
             ),
         ]
 
+        deadline = time.monotonic() + _CLASSIFICATION_BUDGET_SECONDS
         last_exception: Exception | None = None
 
         for model_index, (model_name, llm) in enumerate(self.classifier_llms):
             structured_llm = llm.with_structured_output(GuardrailsDecision)
 
             for attempt in range(GUARDRAILS_MAX_RETRIES + 1):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise GuardrailsClassificationError(
+                        "Guardrails classification budget exhausted"
+                    ) from last_exception
                 try:
                     result: Any = await asyncio.wait_for(
                         structured_llm.ainvoke(
                             prompt, config={"callbacks": [], "tags": ["guardrails"]}
                         ),
-                        timeout=GUARDRAILS_TIMEOUT_SECONDS,
+                        timeout=min(GUARDRAILS_TIMEOUT_SECONDS, remaining),
                     )
                     result = _normalize_decision(result)
                     if model_index > 0:
@@ -743,7 +760,12 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
                     return result
                 except Exception as e:
                     last_exception = e
-                    if attempt < GUARDRAILS_MAX_RETRIES:
+                    if (
+                        attempt < GUARDRAILS_MAX_RETRIES
+                        and not isinstance(e, TimeoutError)
+                        and not _is_permanent_client_error(e)
+                        and time.monotonic() < deadline
+                    ):
                         logger.warning(
                             "Guardrails classification failed with %s attempt %s/%s: %s. Retrying...",
                             model_name,
@@ -753,12 +775,15 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
                         )
                         continue
 
-                    if model_index < len(self.classifier_llms) - 1:
+                    if (
+                        model_index < len(self.classifier_llms) - 1
+                        and time.monotonic() < deadline
+                    ):
                         next_model = self.classifier_llms[model_index + 1][0]
                         logger.error(
                             "Guardrails classification failed with %s after %s attempts: %s. Falling back to %s.",
                             model_name,
-                            GUARDRAILS_MAX_RETRIES + 1,
+                            attempt + 1,
                             e,
                             next_model,
                         )
@@ -766,9 +791,10 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
                         logger.error(
                             "Guardrails classification failed with %s after %s attempts: %s",
                             model_name,
-                            GUARDRAILS_MAX_RETRIES + 1,
+                            attempt + 1,
                             e,
                         )
+                    break
 
         raise GuardrailsClassificationError(
             f"Guardrails classification failed after retries: {last_exception}"

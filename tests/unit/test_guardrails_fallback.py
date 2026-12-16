@@ -5,6 +5,7 @@ import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.runtime import Runtime
@@ -46,7 +47,7 @@ def _middleware_with_models(
 
 
 def test_guardrails_falls_back_after_primary_retries(monkeypatch):
-    """The fallback model should get its own retry budget after primary fails."""
+    """The fallback model can retry while classifier time remains."""
     monkeypatch.setattr(guardrails_module, "GUARDRAILS_MAX_RETRIES", 1)
 
     primary = FakeStructuredModel(
@@ -64,6 +65,54 @@ def test_guardrails_falls_back_after_primary_retries(monkeypatch):
     assert result["decision"] == "ALLOWED"
     assert primary.calls == 2
     assert fallback.calls == 1
+
+
+def test_guardrails_falls_back_with_image_after_client_rejection():
+    image = {"type": "image_url", "image_url": {"url": "https://example.com/image.png"}}
+    request = httpx.Request("POST", "https://example.com/classify")
+    error = httpx.HTTPStatusError(
+        "Unsupported image input", request=request, response=httpx.Response(400)
+    )
+    primary = FakeStructuredModel([error, {"decision": "BLOCKED"}])
+    fallback = FakeStructuredModel([])
+    fallback.ainvoke = AsyncMock(return_value={"decision": "ALLOWED"})
+    middleware = _middleware_with_models(("primary", primary), ("fallback", fallback))
+
+    result = asyncio.run(middleware._classify_query([HumanMessage(content=[image])]))
+
+    assert result["decision"] == "ALLOWED"
+    assert primary.calls == 1
+    assert image in fallback.ainvoke.await_args.args[0][-1].content
+
+
+def test_guardrails_timeouts_share_classifier_budget(monkeypatch):
+    now = 0
+
+    async def elapse_timeout(invocation, timeout):
+        nonlocal now
+        now += timeout
+        await invocation
+        raise TimeoutError
+
+    monkeypatch.setattr(
+        guardrails_module, "time", SimpleNamespace(monotonic=lambda: now)
+    )
+    monkeypatch.setattr(guardrails_module.asyncio, "wait_for", elapse_timeout)
+    primary = FakeStructuredModel([None] * 3)
+    fallback = FakeStructuredModel([None] * 3)
+    unused = FakeStructuredModel([{"decision": "ALLOWED"}])
+    middleware = _middleware_with_models(
+        ("primary", primary), ("fallback", fallback), ("unused", unused)
+    )
+
+    with pytest.raises(GuardrailsClassificationError):
+        asyncio.run(
+            middleware._classify_query([HumanMessage(content="How do agents work?")])
+        )
+
+    assert now == 12
+    assert primary.calls == fallback.calls == 1
+    assert unused.calls == 0
 
 
 def test_guardrails_raises_after_all_models_exhaust_retries(monkeypatch):
