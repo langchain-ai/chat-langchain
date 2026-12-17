@@ -12,6 +12,7 @@ from src.agent.config import (
     summarization_model,
     tool_retry_middleware,
 )
+from src.middleware.docs_read_cleanup_middleware import DocsReadCleanupMiddleware
 from src.middleware.guardrails_middleware import GuardrailsMiddleware
 from src.middleware.ingress_guards_middleware import IngressGuardsMiddleware
 from src.middleware.legal_handoff_middleware import LegalHandoffMiddleware
@@ -63,6 +64,7 @@ docs_agent_middleware = [
     # Docs search returns whole chunks; keep metadata plus short snippets
     # (pages are read with the filesystem tool anyway).
     SearchResultTrimMiddleware(),
+    DocsReadCleanupMiddleware(),
     # Short non-Latin-script questions with English terms got English replies
     # despite the prompt rule; name the reply language per model call.
     ReplyLanguageMiddleware(),

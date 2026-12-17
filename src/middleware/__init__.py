@@ -1,5 +1,6 @@
 """Custom middleware for LangChain agents."""
 
+from src.middleware.docs_read_cleanup_middleware import DocsReadCleanupMiddleware
 from src.middleware.guardrails_middleware import GuardrailsMiddleware
 from src.middleware.retry_middleware import ModelRetryMiddleware
 from src.middleware.search_result_trim_middleware import SearchResultTrimMiddleware
@@ -12,4 +13,5 @@ __all__ = [
     "ToolRetryMiddleware",
     "GuardrailsMiddleware",
     "SearchResultTrimMiddleware",
+    "DocsReadCleanupMiddleware",
 ]
