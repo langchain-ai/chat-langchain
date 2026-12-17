@@ -12,6 +12,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from pydantic import Field
 
+from src.middleware.docs_read_cleanup_middleware import DocsReadCleanupMiddleware
 from src.middleware.search_result_trim_middleware import SearchResultTrimMiddleware
 
 
@@ -57,6 +58,7 @@ def test_trimming_is_wired_inside_tool_retry_wrapper():
         ("search_docs_by_lang_chain", True),
         ("langchainDocs_search_docs_by_lang_chain", False),
         ("unrelated_tool", False),
+        ("langchainDocs_query_docs_filesystem_docs_by_lang_chain", False),
     ],
 )
 def test_large_tool_results_reach_model_after_filesystem_processing(
@@ -67,6 +69,13 @@ def test_large_tool_results_reach_model_after_filesystem_processing(
         f"Page: /{index}\nContent: {'documentation ' * 2000}"
         for index in range(10)
     )
+    cleaned_read = tool_name == "langchainDocs_query_docs_filesystem_docs_by_lang_chain"
+    if cleaned_read:
+        payload = (
+            "export const PatternEmbed = () => {\n"
+            + "  const value = 1;\n" * 2000
+            + "};\n## Core capabilities\nAgents can plan.\n"
+        )
     if malformed:
         payload = payload.replace("Content:", "Content without colon:")
     trimmed_search = tool_name.endswith("search_docs_by_lang_chain") and not malformed
@@ -80,7 +89,7 @@ def test_large_tool_results_reach_model_after_filesystem_processing(
             tool_calls=[{"name": tool_name, "args": {"query": "docs"}, "id": "call-1"}],
         )
     ]
-    if not trimmed_search:
+    if not (trimmed_search or cleaned_read):
         responses.append(
             AIMessage(
                 content="",
@@ -100,7 +109,7 @@ def test_large_tool_results_reach_model_after_filesystem_processing(
         tools=[
             StructuredTool.from_function(search, name=tool_name, description="Search")
         ],
-        middleware=[SearchResultTrimMiddleware()],
+        middleware=[SearchResultTrimMiddleware(), DocsReadCleanupMiddleware()],
         backend=StateBackend(),
     )
     inputs = {"messages": [{"role": "user", "content": "Find docs"}]}
@@ -118,6 +127,12 @@ def test_large_tool_results_reach_model_after_filesystem_processing(
             assert f"Page: /{index}\n" in result
         assert result.count("...") == 10
         assert "/large_tool_results/" not in result
+        assert not state.get("files")
+        assert tool_messages[0] in model.model_inputs[1]
+    elif cleaned_read:
+        result = tool_messages[0].content
+        assert "PatternEmbed omitted (2002 visible lines)" in result
+        assert result.endswith("## Core capabilities\nAgents can plan.\n")
         assert not state.get("files")
         assert tool_messages[0] in model.model_inputs[1]
     else:

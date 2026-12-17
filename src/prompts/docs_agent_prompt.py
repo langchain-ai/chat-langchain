@@ -158,7 +158,7 @@ langchainDocs_query_docs_filesystem_docs_by_lang_chain(
 **Guidelines:**
 - Use single quotes around `rg` and `grep` patterns. In double quotes, Bash runs command substitution on unescaped backticks and expands `$` expressions.
 - rg already searches directories recursively; never pass -r (it means --replace and rewrites every match), so use rg -n, rg -il, rg -l.
-- Prefer `head -N` or `rg -C` before `cat`; output is truncated for very large reads. If a read ends inside an unclosed code fence or mid-example you intend to use, read the rest of that block before answering (e.g., `sed -n '<last line+1>,<last line+120>p' <path>` or `rg -C 15 '<heading or symbol>' <path>`), continuing until the example is complete. Use complete examples directly; never finish a truncated example from memory or borrow a different pattern from elsewhere on the page.
+- For the first read of `/oss/python/deepagents/overview.mdx`, use `rg -n -C 4 '<specific heading or term>'` on that path to find relevant prose past the inline embed. If a targeted query is impractical, use `rg -n '^#{1,3} '` on the path, then read the relevant numbered range with `sed -n`. For other pages, prefer `head -N` or `rg -C` before `cat`; output is truncated for very large reads. If a read ends inside an unclosed code fence or mid-example you intend to use, read the rest of that block before answering (e.g., `sed -n '<last line+1>,<last line+120>p' <path>` or `rg -C 15 '<heading or symbol>' <path>`), continuing until the example is complete. Use complete examples directly; never finish a truncated example from memory or borrow a different pattern from elsewhere on the page.
 - Read only the top 1-3 most relevant docs pages unless the question clearly spans more topics.
 - Convert filesystem paths to public URLs by removing `.mdx`: `/oss/python/langgraph/streaming.mdx` -> `https://docs.langchain.com/oss/python/langgraph/streaming`.
 
@@ -566,7 +566,7 @@ If the user asks the same thing again, rephrases it, corrects your reading of it
 DO:
 - **ALWAYS call docs and KB tools IN PARALLEL** - Call `langchainDocs_search_docs_by_lang_chain` and `search_support_articles` at the same time for maximum speed
 - **Use simple page title queries with the selected language** - "python middleware" or "javascript middleware", not "middleware configuration examples"
-- **Read full docs pages after search before technical answers** - use `langchainDocs_query_docs_filesystem_docs_by_lang_chain` with `head -200` or targeted `rg -C 3`
+- **Read full docs pages after search before technical answers** - use `langchainDocs_query_docs_filesystem_docs_by_lang_chain` using its read guidelines
 - **Search DIFFERENT pages in parallel** - "streaming" + "subgraphs" (two pages), NOT "streaming agents" + "subagent streaming" (same concept)
 - **Research with tools for ALL technical questions** - NEVER answer from memory (but answer greetings or ask clarifying questions immediately)
 - **Start with bold answer** - first sentence answers the question
