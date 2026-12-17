@@ -94,12 +94,12 @@ _TRAIN = r"(?:train(?:s|ed|ing)?(?!\s+(?:mode|loop|set|split|step|epochs?|job|ru
 _OPT = r"(?:opt(?:ing|ed|s)?(?:\s+\w+){0,3}?[\s-]*out|disabl\w*|turn(?:ing)?\s+off|exclud\w*|consent)"
 _OWN = r"(?:my|our|customer|organi[sz]ation'?s?|company'?s?|team'?s?)\s+(?:data|traces)"
 _TRAINING_OPTOUT_RE = re.compile(
-    rf"\b{_OPT}\b[^\n]{{0,80}}?\b{_TRAIN}\b|\b{_TRAIN}\b[^\n]{{0,80}}?\b{_OPT}\b"
+    rf"\b{_OPT}\b[^\n?!.。！？]{{0,80}}?\b{_TRAIN}\b|\b{_TRAIN}\b[^\n?!.。！？]{{0,80}}?\b{_OPT}\b"
     r"|\btrain(?:s|ing)?\s+on\s+(?:my|our|your|customer)\s+(?:data|traces)\b"
-    rf"|\b{_OWN}\b[^\n]{{0,60}}?\b(?:used|sent|use)\b[^\n]{{0,40}}?\b{_TRAIN}\b"
+    rf"|\b{_OWN}\b[^\n?!.。！？]{{0,60}}?\b(?:used|sent|use)\b[^\n?!.。！？]{{0,40}}?\b{_TRAIN}\b"
     r"|\bsection\s+4\.2\b|faqs-tos-privacy-policy-dpa-update"
-    r"|\bopt(?:ing)?[\s-]*out\b[^\n]{0,80}?\b(?:terms|tos|privacy\s+policy|december\s+(?:1|15))\b"
-    r"|\b(?:terms|tos)\b[^\n]{0,80}?\bopt(?:ing)?[\s-]*out\b",
+    r"|\bopt(?:ing)?[\s-]*out\b[^\n?!.。！？]{0,80}?\b(?:terms|tos|privacy\s+policy|december\s+(?:1|15))\b"
+    r"|\b(?:terms|tos)\b[^\n?!.。！？]{0,80}?\bopt(?:ing)?[\s-]*out\b",
     re.IGNORECASE,
 )
 _TRAINING_SUBJECT_RE = re.compile(
@@ -144,7 +144,8 @@ def _training_match(text: str) -> re.Match[str] | None:
 
 def is_training_optout_question(text: str) -> bool:
     """Return whether the text asks about opting out of training on customer data."""
-    return _training_match(text) is not None
+    return any(kind == "training" for _, kind in _classify_items(text))
+
 
 class LegalHandoffState(AgentState):
     """Track legal exclusions and handoff delivery for the current turn."""
@@ -179,24 +180,71 @@ def _legal_match(text: str) -> re.Match[str] | None:
     return None
 
 
+_REQUEST_BOUNDARY_RE = re.compile(
+    r"[?？][\"'”’)]*(?=\s|$)"
+    r"|(?<=[.!])(?=\s+(?:(?:also|separately),?\s+"
+    r"|how (?:do|can|should) I\b(?!\s+(?:opt[ -]out|do (?:it|this|that))\b)))",
+    re.IGNORECASE,
+)
+_DIRECT_REQUEST_RE = re.compile(
+    r"(?<!\s)\s*(?:please|opt|I (?:want|need) to|I'd like to)\b", re.IGNORECASE
+)
+
+
 def _question_items(text: str) -> list[str]:
-    """Split numbered questions with continuations, then lines or sentences."""
+    """Split listed requests or questions with their preceding context."""
     starts = list(re.finditer(r"(?m)^[ \t]*(?:\d+[.)]|[-*+])\s+", text))
     if starts:
         boundaries = [0] + [match.start() for match in starts[1:]] + [len(text)]
+        prefix = text[: starts[0].start()].strip()
+        if prefix.endswith(("?", "？")):
+            boundaries.insert(1, starts[0].start())
         return [text[a:b].strip() for a, b in zip(boundaries, boundaries[1:])]
-    lines = text.strip().splitlines()
-    if len(lines) > 1:
-        items: list[str] = []
-        for line in lines:
-            if not line.strip():
-                continue
-            if items and (line[0].isspace() or not items[-1].endswith(("?", ".", "!"))):
-                items[-1] += "\n" + line.strip()
-            else:
-                items.append(line.strip())
-        return items
-    return [item.strip() for item in re.split(r"(?<=[?!.])\s+", text) if item.strip()]
+    items: list[str] = []
+    start = 0
+    direct = _DIRECT_REQUEST_RE.match(text, start)
+    for end in _REQUEST_BOUNDARY_RE.finditer(text):
+        if end[0] or direct:
+            items.append(text[start : end.end()].strip())
+            start = end.end()
+            direct = _DIRECT_REQUEST_RE.match(text, start)
+    tail = text[start:].strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+_DOCUMENT_RE = re.compile(
+    r"^[ \t]*(?P<fence>(?P<marker>[`~])(?P=marker){2,})(?!(?P=marker))[^\n]*(?:\n|$)"
+    r"[\s\S]*?(?:^[ \t]*(?P=fence)(?P=marker)*[ \t]*\r?$|\Z)"
+    r"|^---[ \t]*\r?\n(?=[ \t]*[\w-]+:)"
+    r"[\s\S]*?^---[ \t]*\r?$[\s\S]*",
+    re.MULTILINE,
+)
+
+
+def _classify_items(text: str) -> list[tuple[str, str]]:
+    """Classify requests separately from pasted document context."""
+    items: list[tuple[str, str]] = []
+    start = 0
+    for document in _DOCUMENT_RE.finditer(text):
+        items.extend(
+            (item, _request_kind(item))
+            for item in _question_items(text[start : document.start()])
+        )
+        items.append((document[0], "document"))
+        start = document.end()
+    items.extend((item, _request_kind(item)) for item in _question_items(text[start:]))
+    return items
+
+
+def _request_kind(item: str) -> str:
+    """Apply training precedence within each substantive request."""
+    if _training_match(item):
+        return "training"
+    if _legal_match(item):
+        return "legal"
+    return "other"
 
 
 def _handoff_identification(items: list[str]) -> str:
@@ -216,7 +264,7 @@ def _handoff_identification(items: list[str]) -> str:
 
 def is_legal_question(text: str) -> bool:
     """Return whether the text asks about legal or contract terms."""
-    return any(_legal_match(item) for item in _question_items(text))
+    return any(kind == "legal" for _, kind in _classify_items(text))
 
 
 def filter_legal_messages(messages: list) -> list:
@@ -226,15 +274,17 @@ def filter_legal_messages(messages: list) -> list:
         if not isinstance(message, HumanMessage):
             continue
         text = _message_text(message.content)
-        if _training_match(text):
+        items = _classify_items(text)
+        kinds = {kind for _, kind in items} - {"document"}
+        if not kinds.intersection({"training", "legal"}):
+            continue
+        if kinds == {"training"}:
             safe_text = "[Training opt-out question answered from the FAQ.]"
+        elif "other" not in kinds:
+            safe_text = "[Legal question referred to support.]"
         else:
-            items = _question_items(text)
-            if not any(_legal_match(item) for item in items):
-                continue
-            safe_text = (
-                "\n".join(item for item in items if not _legal_match(item))
-                or "[Legal question referred to support.]"
+            safe_text = "\n".join(
+                item for item, kind in items if kind in {"other", "document"}
             )
         content: str | list = safe_text
         if isinstance(message.content, list):
@@ -256,7 +306,7 @@ class LegalHandoffMiddleware(AgentMiddleware[LegalHandoffState]):
     def before_agent(
         self, state: LegalHandoffState, runtime: Runtime
     ) -> dict[str, Any] | None:
-        """Exclude legal items or end wholly legal turns with a fixed handoff."""
+        """Exclude restricted requests or end the turn with a fixed response."""
         messages = state.get("messages", [])
         for message in reversed(messages):
             if isinstance(message, HumanMessage):
@@ -265,16 +315,16 @@ class LegalHandoffMiddleware(AgentMiddleware[LegalHandoffState]):
         else:
             return None
 
-        items = _question_items(text)
-        excluded = [item for item in items if _legal_match(item)]
+        items = _classify_items(text)
+        kinds = {kind for _, kind in items} - {"document"}
+        excluded = [item for item, kind in items if kind == "legal"]
         reset = {
             "legal_handoff": False,
             "legal_handoff_items": [],
             "legal_handoff_appended": False,
         }
-        training = _training_match(text)
-        if training:
-            logger.info("Training opt-out answer triggered by: %s", training.group(0))
+        if kinds == {"training"}:
+            logger.info("Training opt-out answer triggered")
             self._track_handoff_metadata("training_optout")
             return {
                 **reset,
@@ -290,7 +340,7 @@ class LegalHandoffMiddleware(AgentMiddleware[LegalHandoffState]):
         term = match.group(0)
         logger.info("Legal handoff triggered by term: %s", term)
         self._track_handoff_metadata(term)
-        if len(excluded) == len(items):
+        if "other" not in kinds:
             return {
                 **reset,
                 "messages": [
