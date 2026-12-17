@@ -7,6 +7,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_openai import ChatOpenAI
 from langgraph.runtime import Runtime
 
 os.environ["USE_LOCAL_PROMPTS"] = "1"
@@ -48,22 +51,60 @@ def _middleware_with_models(
 def test_guardrails_falls_back_after_primary_retries(monkeypatch):
     """The fallback model should get its own retry budget after primary fails."""
     monkeypatch.setattr(guardrails_module, "GUARDRAILS_MAX_RETRIES", 1)
+    monkeypatch.setenv("OPENAI_API_KEY", "dummy")
+    monkeypatch.setenv("GOOGLE_API_KEY", "dummy")
+    openai_payloads = []
+    gemini_options = []
+    get_request_payload = ChatOpenAI._get_request_payload
 
-    primary = FakeStructuredModel(
-        [RuntimeError("primary down"), RuntimeError("still down")]
+    def fail_openai(model, *args, **kwargs):
+        openai_payloads.append(get_request_payload(model, *args, **kwargs))
+        raise RuntimeError("primary down")
+
+    async def generate_gemini(model, messages, **kwargs):
+        gemini_options.append(kwargs)
+        return ChatResult(
+            generations=[
+                ChatGeneration(
+                    message=AIMessage(
+                        content='{"decision": "ALLOWED", "explanation": ""}',
+                    )
+                )
+            ]
+        )
+
+    monkeypatch.setattr(ChatOpenAI, "_get_request_payload", fail_openai)
+    monkeypatch.setattr(ChatGoogleGenerativeAI, "_agenerate", generate_gemini)
+    middleware = GuardrailsMiddleware(
+        model="openai:gpt-5.4-nano",
+        fallback_model="google_genai:gemini-3.5-flash-lite",
     )
-    fallback = FakeStructuredModel(
-        [{"decision": "ALLOWED", "explanation": "LangChain-related question."}]
-    )
-    middleware = _middleware_with_models(("primary", primary), ("fallback", fallback))
 
     result = asyncio.run(
         middleware._classify_query([HumanMessage(content="How do agents work?")])
     )
 
     assert result["decision"] == "ALLOWED"
-    assert primary.calls == 2
-    assert fallback.calls == 1
+    assert len(openai_payloads) == 2
+    key = openai_payloads[0]["prompt_cache_key"]
+    assert key
+    assert openai_payloads[1]["prompt_cache_key"] == key
+    assert len(gemini_options) == 1
+    assert "prompt_cache_key" not in gemini_options[0]
+    assert "prompt_cache_retention" not in gemini_options[0]
+
+    asyncio.run(
+        middleware._classify_query([HumanMessage(content="How do tools work?")])
+    )
+    assert openai_payloads[-1]["prompt_cache_key"] == key
+
+    monkeypatch.setattr(
+        guardrails_module, "_GUARDRAILS_SYSTEM_PROMPT", "Updated prompt"
+    )
+    asyncio.run(
+        middleware._classify_query([HumanMessage(content="How do agents work?")])
+    )
+    assert openai_payloads[-1]["prompt_cache_key"] != key
 
 
 def test_guardrails_raises_after_all_models_exhaust_retries(monkeypatch):
