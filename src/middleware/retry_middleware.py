@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import os
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
 
 from langchain.agents.middleware.types import (
     AgentMiddleware,
@@ -11,7 +11,10 @@ from langchain.agents.middleware.types import (
     ModelRequest,
     ModelResponse,
 )
-from langchain_core.messages import AIMessage
+from langchain_core.callbacks import AsyncCallbackManager, BaseCallbackHandler
+from langchain_core.messages import AIMessage, AIMessageChunk
+from langchain_core.outputs import ChatGenerationChunk, GenerationChunk
+from langchain_fireworks import ChatFireworks
 
 logger = logging.getLogger(__name__)
 
@@ -21,10 +24,40 @@ RETRYABLE_FINISH_REASONS = {
 }
 
 
-# Wall-clock cap per model attempt. The provider `timeout` is a per-read HTTP
-# timeout, so a stalled stream can hang a run indefinitely. Real Gemini calls
-# on prod (7,812 calls, Nov 17-18 PT) peaked at 14.4s, p99.9 8.8s.
+# Wall-clock cap for other providers and time to first output or between output
+# chunks for Fireworks. Fireworks also has an overall cap of four idle windows.
 MODEL_ATTEMPT_DEADLINE = float(os.getenv("MODEL_ATTEMPT_DEADLINE", "45"))
+
+
+class _FireworksProgressCallback(BaseCallbackHandler):
+    run_inline = True
+
+    def __init__(self, timeout: asyncio.Timeout, idle_seconds: float):
+        self.timeout = timeout
+        self.idle_seconds = idle_seconds
+        self.loop = asyncio.get_running_loop()
+        self.deadline = self.loop.time() + 4 * idle_seconds
+
+    def on_llm_new_token(
+        self,
+        token: str | list[str | dict[str, Any]],
+        *,
+        chunk: GenerationChunk | ChatGenerationChunk | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Extend the idle deadline on generated text, reasoning, or tool output."""
+        message = chunk.message if isinstance(chunk, ChatGenerationChunk) else None
+        if token or (
+            isinstance(message, AIMessageChunk)
+            and (
+                message.tool_call_chunks
+                or message.additional_kwargs.get("reasoning_content")
+            )
+        ):
+            if not self.timeout.expired():
+                self.timeout.reschedule(
+                    min(self.loop.time() + self.idle_seconds, self.deadline)
+                )
 
 
 class ModelAttemptTimeoutError(Exception):
@@ -85,12 +118,32 @@ class ModelRetryMiddleware(AgentMiddleware):
             try:
                 if self.attempt_deadline:
                     try:
-                        response = await asyncio.wait_for(
-                            handler(request), timeout=self.attempt_deadline
-                        )
-                    except asyncio.TimeoutError as exc:
+                        async with asyncio.timeout(self.attempt_deadline) as timeout:
+                            attempt_request = request
+                            if isinstance(request, ModelRequest) and isinstance(
+                                request.model, ChatFireworks
+                            ):
+                                callbacks = AsyncCallbackManager.configure(
+                                    inheritable_callbacks=request.model.callbacks,
+                                    local_callbacks=[
+                                        _FireworksProgressCallback(
+                                            timeout, self.attempt_deadline
+                                        )
+                                    ],
+                                )
+                                attempt_request = request.override(
+                                    model=request.model.model_copy(
+                                        update={
+                                            "streaming": True,
+                                            "callbacks": callbacks,
+                                        }
+                                    )
+                                )
+                            response = await handler(attempt_request)
+                    except TimeoutError as exc:
                         raise ModelAttemptTimeoutError(
-                            f"Model attempt exceeded {self.attempt_deadline:.0f}s"
+                            f"Model attempt timed out (configured deadline: "
+                            f"{self.attempt_deadline:.0f}s)"
                         ) from exc
                 else:
                     response = await handler(request)
