@@ -58,6 +58,13 @@ _LEGAL_CONTEXT_RE = re.compile(
     r"customer terms)\b",
     re.IGNORECASE,
 )
+_PASTED_DOCUMENT_RE = re.compile(
+    r"^[ \t]{0,3}(?P<fence>(?P<marker>`|~)(?P=marker){2,})[^\n]*(?:\n|$).*?"
+    r"(?:^[ \t]{0,3}(?P=fence)(?P=marker)*[ \t]*\r?(?:\n|$)|\Z)"
+    r"|^---[ \t]*\r?\n(?=[\w-]+:[ \t])"
+    r".*?^(?:---|\.\.\.)[ \t]*\r?(?:\n|$).*\Z",
+    re.MULTILINE | re.DOTALL,
+)
 
 # Portal chats are not monitored; support only sees a conversation once the
 # customer opens a ticket. Never promise a follow-up here, point to the ticket
@@ -144,7 +151,10 @@ def _training_match(text: str) -> re.Match[str] | None:
 
 def is_training_optout_question(text: str) -> bool:
     """Return whether the text asks about opting out of training on customer data."""
-    return _training_match(text) is not None
+    return any(
+        _training_match(item) for item, pasted in _message_items(text) if not pasted
+    )
+
 
 class LegalHandoffState(AgentState):
     """Track legal exclusions and handoff delivery for the current turn."""
@@ -195,8 +205,28 @@ def _question_items(text: str) -> list[str]:
                 items[-1] += "\n" + line.strip()
             else:
                 items.append(line.strip())
-        return items
-    return [item.strip() for item in re.split(r"(?<=[?!.])\s+", text) if item.strip()]
+    else:
+        items = lines
+    return [
+        sentence.strip()
+        for item in items
+        for sentence in re.split(r"(?<=[?!.])\s+", item)
+        if sentence.strip()
+    ]
+
+
+def _message_items(text: str) -> list[tuple[str, bool]]:
+    """Split user questions and verbatim pasted documents in message order."""
+    items: list[tuple[str, bool]] = []
+    start = 0
+    for match in _PASTED_DOCUMENT_RE.finditer(text):
+        items.extend(
+            (item, False) for item in _question_items(text[start : match.start()])
+        )
+        items.append((match[0], True))
+        start = match.end()
+    items.extend((item, False) for item in _question_items(text[start:]))
+    return items
 
 
 def _handoff_identification(items: list[str]) -> str:
@@ -216,7 +246,9 @@ def _handoff_identification(items: list[str]) -> str:
 
 def is_legal_question(text: str) -> bool:
     """Return whether the text asks about legal or contract terms."""
-    return any(_legal_match(item) for item in _question_items(text))
+    return any(
+        _legal_match(item) for item, pasted in _message_items(text) if not pasted
+    )
 
 
 def filter_legal_messages(messages: list) -> list:
@@ -226,16 +258,19 @@ def filter_legal_messages(messages: list) -> list:
         if not isinstance(message, HumanMessage):
             continue
         text = _message_text(message.content)
-        if _training_match(text):
-            safe_text = "[Training opt-out question answered from the FAQ.]"
-        else:
-            items = _question_items(text)
-            if not any(_legal_match(item) for item in items):
-                continue
-            safe_text = (
-                "\n".join(item for item in items if not _legal_match(item))
-                or "[Legal question referred to support.]"
-            )
+        remaining = []
+        changed = False
+        for item, pasted in _message_items(text):
+            if not pasted and _training_match(item):
+                remaining.append("[Answered using the training FAQ.]")
+                changed = True
+            elif not pasted and _legal_match(item):
+                changed = True
+            else:
+                remaining.append(item)
+        if not changed:
+            continue
+        safe_text = "\n".join(remaining) or "[Legal question referred to support.]"
         content: str | list = safe_text
         if isinstance(message.content, list):
             content = [{"type": "text", "text": safe_text}] + [
@@ -265,14 +300,16 @@ class LegalHandoffMiddleware(AgentMiddleware[LegalHandoffState]):
         else:
             return None
 
-        items = _question_items(text)
+        items = [item for item, pasted in _message_items(text) if not pasted]
         excluded = [item for item in items if _legal_match(item)]
         reset = {
             "legal_handoff": False,
             "legal_handoff_items": [],
             "legal_handoff_appended": False,
         }
-        training = _training_match(text)
+        training = next(
+            (match for item in items if (match := _training_match(item))), None
+        )
         if training:
             logger.info("Training opt-out answer triggered by: %s", training.group(0))
             self._track_handoff_metadata("training_optout")
