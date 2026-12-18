@@ -137,7 +137,7 @@ def test_non_concurrent_mode_still_blocks_in_before_agent():
     assert result["jump_to"] == "end"
 
 
-@pytest.mark.parametrize("decision", ["ALLOWED", "BLOCKED"])
+@pytest.mark.parametrize("decision", ["ALLOWED", "BLOCKED", "FAILED_OPEN"])
 @pytest.mark.parametrize("concurrent", [True, False])
 def test_decision_metadata_persisted_on_open_spans(monkeypatch, decision, concurrent):
     from src.middleware import guardrails_middleware as guardrails_module
@@ -148,7 +148,11 @@ def test_decision_metadata_persisted_on_open_spans(monkeypatch, decision, concur
     middleware._pending = {}
     monkeypatch.setattr(guardrails_module, "ALLOWED_SAMPLE_RATE", 0)
     monkeypatch.setattr(middleware, "_add_to_dataset", AsyncMock())
-    explanation = "Classification explanation."
+    explanation = (
+        "Guardrails classification unavailable."
+        if decision == "FAILED_OPEN"
+        else "Classification explanation."
+    )
     rejection = AIMessage(content="Please ask about LangChain.")
     started = asyncio.Event()
     release = asyncio.Event()
@@ -162,6 +166,8 @@ def test_decision_metadata_persisted_on_open_spans(monkeypatch, decision, concur
             started.set()
             if concurrent:
                 await release.wait()
+            if decision == "FAILED_OPEN":
+                raise GuardrailsClassificationError("down") from TimeoutError()
             return {"decision": decision, "explanation": explanation}
 
     async def reject(content):
@@ -217,9 +223,13 @@ def test_decision_metadata_persisted_on_open_spans(monkeypatch, decision, concur
         assert before == (
             {"messages": [rejection], "off_topic_query": True, "jump_to": "end"}
             if decision == "BLOCKED"
+            else {"off_topic_query": False}
+            if decision == "FAILED_OPEN"
             else None
         )
     for run in decision_runs:
         metadata = persisted[run.id]["extra"]["metadata"]
         assert metadata["guardrails_result"] == decision
         assert metadata["guardrails_explanation"] == explanation
+        if decision == "FAILED_OPEN":
+            assert metadata["guardrails_failure_class"] == "TimeoutError"
