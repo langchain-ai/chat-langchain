@@ -128,3 +128,23 @@ async def test_invalid_request_without_status_code_is_not_retried(name):
 
     assert caught.value is exc
     assert calls["n"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("message", "attempts"),
+    [
+        ("429: Your billing account has exceeded its monthly spending cap.", 1),
+        ("429 RESOURCE_EXHAUSTED: You exceeded your current quota.", 3),
+    ],
+)
+async def test_google_rate_limit_error_without_status_code(message, attempts):
+    error_type = type("GoogleRateLimitError", (Exception,), {})
+    exc = error_type(message)
+    handler, calls = _counting_handler(exc)
+
+    with pytest.raises(error_type) as caught:
+        await _make_middleware().awrap_model_call(request=object(), handler=handler)
+
+    assert caught.value is exc
+    assert calls["n"] == attempts

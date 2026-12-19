@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import dotenv
 from langchain.chat_models import init_chat_model
 from langchain_core.runnables import Runnable, RunnableLambda
+from langchain_core.runnables.retry import RunnableRetry
 
 from src.middleware.model_experiment_middleware import (
     ARM_BASE,
@@ -23,6 +24,7 @@ from src.middleware.retry_middleware import (
     RETRYABLE_FINISH_REASONS,
     MalformedResponseError,
     ModelRetryMiddleware,
+    is_billing_spending_cap_error,
 )
 from src.middleware.tool_retry_middleware import ToolRetryMiddleware
 
@@ -236,13 +238,19 @@ def _raise_for_retryable_finish_reason(response: object) -> object:
     return response
 
 
+def _is_retryable_model_error(exc: BaseException) -> bool:
+    return isinstance(exc, Exception) and not is_billing_spending_cap_error(exc)
+
+
 def _init_retrying_model(model: str) -> Runnable:
-    return (
-        init_chat_model(
-            model=model, max_tokens=MODEL_MAX_TOKENS, timeout=MODEL_REQUEST_TIMEOUT
-        )
-        | RunnableLambda(_raise_for_retryable_finish_reason)
-    ).with_retry(stop_after_attempt=MAX_RETRIES + 1)
+    runnable = init_chat_model(
+        model=model, max_tokens=MODEL_MAX_TOKENS, timeout=MODEL_REQUEST_TIMEOUT
+    ) | RunnableLambda(_raise_for_retryable_finish_reason)
+    return RunnableRetry(
+        bound=runnable,
+        retry_exception_types=_is_retryable_model_error,
+        max_attempt_number=MAX_RETRIES + 1,
+    )
 
 
 def init_retry_fallback_model(model: str) -> Runnable:

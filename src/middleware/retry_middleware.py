@@ -37,6 +37,11 @@ class MalformedResponseError(Exception):
     pass
 
 
+def is_billing_spending_cap_error(exc: BaseException) -> bool:
+    """Identify explicit billing spending-cap failures."""
+    return "spending cap" in str(exc).casefold()
+
+
 class ModelRetryMiddleware(AgentMiddleware):
     """Retry exceptions and unusable model responses before fallback."""
 
@@ -115,6 +120,9 @@ class ModelRetryMiddleware(AgentMiddleware):
             except Exception as e:
                 # A stalled model should hand control to fallback immediately.
                 if isinstance(e, ModelAttemptTimeoutError):
+                    raise
+
+                if is_billing_spending_cap_error(e):
                     raise
 
                 # Don't retry client errors (4xx) - they indicate an invalid

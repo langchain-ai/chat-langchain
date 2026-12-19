@@ -1,5 +1,9 @@
 """Tests for summarization middleware retry/fallback wiring."""
 
+import pytest
+from langchain_core.messages import AIMessage
+from langchain_core.runnables import RunnableLambda
+
 from src.agent import config
 from src.middleware.summarization_middleware import CustomSummarizationMiddleware
 from src.prompts.context_summary_prompt import context_summary_prompt
@@ -87,3 +91,41 @@ def test_entrypoint_primary_has_effective_limits():
 
     result = asyncio.run(chain(request, handler))
     assert result.model_response.result[-1].content == "Answer"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("message", "expected_answer"),
+    [
+        (
+            "429: Your billing account has exceeded its monthly spending cap.",
+            "fallback",
+        ),
+        ("429 RESOURCE_EXHAUSTED: You exceeded your current quota.", "primary"),
+    ],
+)
+async def test_summary_fallback_after_google_rate_limit(
+    monkeypatch, message, expected_answer
+):
+    error_type = type("GoogleRateLimitError", (Exception,), {})
+    primary_outcomes = iter([error_type(message), AIMessage(content="primary")])
+
+    async def primary(_):
+        outcome = next(primary_outcomes)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    async def fallback(_):
+        return AIMessage(content="fallback")
+
+    def init_model(*, model, **kwargs):
+        return RunnableLambda(primary if model == config.DEFAULT_MODEL.id else fallback)
+
+    monkeypatch.setattr(config, "init_chat_model", init_model)
+    monkeypatch.setattr(config, "MAX_RETRIES", 1)
+    result = await config.init_retry_fallback_model(config.DEFAULT_MODEL.id).ainvoke(
+        "Summarize"
+    )
+
+    assert result.content == expected_answer
