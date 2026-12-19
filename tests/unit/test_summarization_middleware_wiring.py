@@ -1,5 +1,7 @@
 """Tests for summarization middleware retry/fallback wiring."""
 
+import pytest
+
 from src.agent import config
 from src.middleware.summarization_middleware import CustomSummarizationMiddleware
 from src.prompts.context_summary_prompt import context_summary_prompt
@@ -87,3 +89,35 @@ def test_entrypoint_primary_has_effective_limits():
 
     result = asyncio.run(chain(request, handler))
     assert result.model_response.result[-1].content == "Answer"
+
+
+@pytest.mark.asyncio
+async def test_entrypoint_supplies_activation_guidance_with_stale_context():
+    from langchain.agents.factory import _chain_async_model_call_handlers
+    from langchain.agents.middleware import ModelRequest, ModelResponse
+    from langchain_core.messages import AIMessage, SystemMessage
+
+    from agent import PlanActivationMiddleware, agent
+    from src.prompts.docs_agent_prompt import PLAN_ACTIVATION_GUIDANCE
+
+    stale_prompt = SystemMessage(content="Answer from official documentation.")
+    middleware = [
+        item.awrap_model_call
+        for item in agent.config["middleware"]
+        if isinstance(item, PlanActivationMiddleware)
+    ]
+    chain = _chain_async_model_call_handlers(middleware)
+
+    async def model_call(request):
+        assert (
+            request.system_message.text
+            == stale_prompt.text + "\n\n" + PLAN_ACTIVATION_GUIDANCE
+        )
+        return ModelResponse(result=[AIMessage(content="Answer")])
+
+    request = ModelRequest(
+        model=config.default_model, messages=[], system_message=stale_prompt
+    )
+    response = await chain(request, model_call)
+    assert response.model_response.result[-1].text == "Answer"
+    assert request.system_message == stale_prompt

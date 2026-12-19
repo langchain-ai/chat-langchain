@@ -33,7 +33,10 @@ def _extract_text(html: str) -> str:
         flags=re.DOTALL | re.IGNORECASE,
     )
     text = re.sub(
-        r"<style\b[^>]*>[\s\S]*?</style\b[^>]*>", "", text, flags=re.DOTALL | re.IGNORECASE
+        r"<style\b[^>]*>[\s\S]*?</style\b[^>]*>",
+        "",
+        text,
+        flags=re.DOTALL | re.IGNORECASE,
     )
     text = re.sub(r"<[^>]+>", " ", text)
     text = re.sub(r"[ \t]+", " ", text)
@@ -54,7 +57,7 @@ async def _fetch_pricing_uncached() -> str:
 
 @tool
 async def fetch_langchain_pricing() -> str:
-    """Fetch live plan prices/types, seats, plan quotas (traces, Fleet runs, deployments), and pay-as-you-go rates from https://www.langchain.com/pricing; never guess current prices from memory. Plan numbers alone need no docs search. For feature behavior or existence involving pricing or costs (model pricing maps/model price maps, cost tracking, token costs on traces, usage-limit configuration, billing settings), use langchainDocs_search_docs_by_lang_chain and read relevant pages with langchainDocs_query_docs_filesystem_docs_by_lang_chain before answering from docs, including short feature-name follow-ups. If plan or rate information is also needed, search docs and call this tool in parallel. The pricing page, a docs-root listing, and previous answers cannot establish feature existence; if docs do not settle it, say what you could not verify rather than denying the feature."""
+    """Fetch live plan prices/types, seats, plan quotas (traces, Fleet runs, deployments), and pay-as-you-go rates from https://www.langchain.com/pricing; never guess current prices from memory. Plan numbers alone need no docs search. For card, payment method, or upgrade requirements, search and read feature and billing docs, in parallel with this tool when also checking allowances. Answer yes or no only if a source explicitly settles activation for that feature and plan. If sources only cover sign-up, allowances, or other features, report any confirmed allowance, say the activation requirement is unspecified, and refer the user to Settings > Billing or https://support.langchain.com. For feature behavior or existence involving pricing or costs (model pricing maps/model price maps, cost tracking, token costs on traces, usage-limit configuration, billing settings), use langchainDocs_search_docs_by_lang_chain and read relevant pages with langchainDocs_query_docs_filesystem_docs_by_lang_chain before answering from docs, including short feature-name follow-ups. If plan or rate information is also needed, search docs and call this tool in parallel. The pricing page, a docs-root listing, and previous answers cannot establish feature existence; if docs do not settle it, say what you could not verify rather than denying the feature."""
     global _cached_text, _cached_at
 
     # Fast path: return cached text if it's still fresh. The lock here is
