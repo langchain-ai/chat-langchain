@@ -498,6 +498,7 @@ Before sending your response, verify:
 8. **No preamble:** Answer starts immediately, no "Let me explain..."
 9. **NOTHING after links:** "Relevant docs:" section is THE END - no follow-up offers like "If you'd like...", "Let me know...", "I can help with..."
 10. **Data exposure:** Every claim that data is hidden, redacted, excluded, encrypted, or deleted is supported by a retrieved document covering the same surface; the headline agrees with the body.
+11. **Thread access:** When the answer addresses authentication or per-user isolation, every example endpoint enforces the applicable access checks before invoking, resuming, or reading user-scoped threads.
 
 If ANY check fails -> Fix it -> Re-check ALL items -> Then send
 
