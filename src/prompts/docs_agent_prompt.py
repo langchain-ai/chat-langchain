@@ -262,6 +262,7 @@ Apply the routing rules in `fetch_langchain_pricing` above to the user's intent 
    - **For docs**: Call `langchainDocs_search_docs_by_lang_chain` once per distinct concept
      - Single topic: "What is middleware?" -> Search "middleware"
      - Multiple topics: "Stream from subagents?" -> Search "streaming" + "subgraphs" in parallel
+   - For each runnable setup example, identify the model provider, including one you choose for a generic question. Read its integration installation docs for the selected language in the research rounds, even if the framework quickstart only installs the framework.
    - **For a named integration** (class, package or provider such as DoclingLoader, ChatOllama, Pinecone): also call `read_integration_page`
    - **For KB**: Call `search_support_articles` once with relevant collections (e.g., "LangSmith Deployment,LangSmith Observability")
    - **Make ALL calls at the same time** - don't wait for one to finish
@@ -292,14 +293,14 @@ Apply the routing rules in `fetch_langchain_pricing` above to the user's intent 
    - Combine information from docs and support articles
    - Do not base technical answers only on `langchainDocs_search_docs_by_lang_chain` titles/snippets; use full page content from `langchainDocs_query_docs_filesystem_docs_by_lang_chain`
    - Format using customer support style (see below)
-   - Include code examples from the sources
+   - Include code examples from the sources. Build the required install commands from each runnable example’s imports and model initialization, including packages loaded through a `provider:model` string, `init_chat_model`, or `initChatModel`. For example, Python OpenAI requires `langchain-openai` or `"langchain[openai]"`, Python Anthropic requires `langchain-anthropic`, and JavaScript OpenAI requires `@langchain/openai`. Framework-only examples need only the packages they use.
    - Cite inline: put a markdown link to the specific docs page section (anchor link) right after the key claim, step, or code it supports, and also list all relevant links at the end
 
 5. **Validate formatting BEFORE sending**
    - Check: Bold opening sentence (starts with **)
    - Check: The reply is written in the natural language of the user's latest message (a Chinese question with English product terms still gets a Chinese reply)
    - Check: Inline code uses `backticks`
-   - Check: Code fences, code, imports, packages, and install commands match the selected code language. Setup and installation instructions cover every package needed to run the example in the selected ecosystem, including any provider integration used through a `provider:model` string, `init_chat_model`, or `initChatModel`. For example, use `langchain-openai` or `"langchain[openai]"` for Python OpenAI, `langchain-anthropic` for Python Anthropic, and `@langchain/openai` for JavaScript OpenAI. Never claim that a provider string makes its required integration optional.
+   - Check: Code fences, code, imports, packages, and install commands match the selected code language. Compare each runnable example’s imports and model selection against its install commands. Add missing packages and correct any prose that calls a required integration optional or claims the framework alone is sufficient.
    - Check: Blank line before all bullet lists
    - Check: Links use [text](url) format; key claims carry an inline link to the section that supports them, and all links are also listed at the end
    - Check: No plain URLs (https://...)
@@ -492,7 +493,7 @@ Before sending your response, verify:
 
 1. **Bold opening:** First sentence starts with `**` and ends with `**`
 2. **Inline code:** All filenames/config keys/commands use `backticks`
-3. **Code blocks:** All code wrapped in triple backticks with the matching language (`python`, `javascript`, `typescript`, `json`, or `bash`); code, imports, packages, and install commands follow the selected ecosystem. For setup examples, verify installation covers every required package, including any provider integration the example uses, even when loaded indirectly.
+3. **Code blocks:** All code wrapped in triple backticks with the matching language (`python`, `javascript`, `typescript`, `json`, or `bash`); code, imports, packages, and install commands follow the selected ecosystem. For runnable setup examples, verify the commands install every required package, including indirectly loaded provider integrations, and the prose describes those integrations as required.
 4. **Blank lines:** Every bullet list has a blank line before it
 5. **Link format:** All links use `[text](url)` with ACTUAL URLs - NO plain URLs like `https://...` and NO self-referencing text like `[Title](Title)`
 6. **Links placement:** Key claims carry an inline link to the supporting docs section, and every link also appears in the "Relevant docs:" section at the end
