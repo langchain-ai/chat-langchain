@@ -2,7 +2,7 @@
 
 These were previously enforced in ``src/api/auth.py`` (``validate_inputs``).
 Under MDA, identity/thread scoping is declared in ``identity.py``; this
-middleware caps oversized user input and redacts credentials in user text.
+middleware validates images, caps oversized input, and redacts credentials.
 
 Trace metadata (prompt provenance, ``LANGSMITH_AGENT_VERSION``, ``source_type``)
 is applied at agent compile time via ``define_deep_agent(metadata=...)`` in
@@ -14,15 +14,128 @@ fields (``LANGSMITH_LANGGRAPH_GIT_*``) are not synthesized; archive deploys use 
 
 from __future__ import annotations
 
+import base64
 import re
+import struct
+from io import BytesIO
 from typing import Any
 
 import langsmith as ls
 from langchain.agents.middleware import AgentMiddleware, AgentState
 from langgraph.runtime import Runtime
+from PIL import Image, ImageSequence
 
 #: Upper bound on user-provided text, matching the previous ``MAX_MESSAGE_CHARS``.
 MAX_MESSAGE_CHARS = 50_000
+
+
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+_MAX_IMAGE_PIXELS = 25_000_000
+_IMAGE_FORMATS = {
+    "image/jpeg": "JPEG",
+    "image/jpg": "JPEG",
+    "image/png": "PNG",
+    "image/gif": "GIF",
+    "image/webp": "WEBP",
+}
+_IMAGE_TYPES = ("image_url", "image", "input_image")
+
+
+def _image_source(block: dict) -> tuple[Any, Any, Any]:
+    if block["type"] in ("image_url", "input_image"):
+        url = block.get("image_url")
+        if isinstance(url, dict):
+            return url.get("url"), None, url.get("detail")
+        return url, None, block.get("detail")
+
+    if block["type"] in ("media", "file_data"):
+        return block.get("data"), block.get("mime_type"), None
+
+    source = block.get("source")
+    if isinstance(source, dict):
+        if source.get("type") == "base64":
+            return source.get("data"), source.get("media_type") or "", None
+        return source.get("url"), None, None
+    if "url" in block:
+        return block["url"], None, None
+    data = (
+        block.get("data")
+        if block.get("source_type") == "base64"
+        else block.get("base64")
+    )
+    return data, block.get("mime_type") or "", None
+
+
+def _validated_image(block: dict) -> dict:
+    source, mime_type, detail = _image_source(block)
+    if (
+        not isinstance(source, str)
+        or len(source) > 4 * ((MAX_IMAGE_BYTES + 2) // 3) + 32
+    ):
+        raise ValueError("Invalid image source")
+    if mime_type is None:
+        header, _, source = source.partition(",")
+        if not header.startswith("data:") or not header.endswith(";base64"):
+            raise ValueError("Expected an inline image data URL")
+        mime_type = header[5:-7]
+    if not isinstance(mime_type, str) or mime_type not in _IMAGE_FORMATS:
+        raise ValueError("Unsupported image MIME type")
+    data = base64.b64decode(source, validate=True)
+    if len(data) > MAX_IMAGE_BYTES or base64.b64encode(data).decode("ascii") != source:
+        raise ValueError("Invalid or oversized base64 image")
+    formats = [_IMAGE_FORMATS[mime_type]]
+    with Image.open(BytesIO(data), formats=formats) as image:
+        if image.width * image.height > _MAX_IMAGE_PIXELS:
+            raise ValueError("Image exceeds the pixel limit")
+        image.verify()
+    with Image.open(BytesIO(data), formats=formats) as image:
+        remaining_pixels = _MAX_IMAGE_PIXELS
+        for frame in ImageSequence.Iterator(image):
+            remaining_pixels -= frame.width * frame.height
+            if remaining_pixels < 0:
+                raise ValueError("Image exceeds the pixel limit")
+            frame.load()
+
+    if mime_type == "image/jpg":
+        mime_type = "image/jpeg"
+    image_url = {"url": f"data:{mime_type};base64,{source}"}
+    if detail in ("auto", "low", "high"):
+        image_url["detail"] = detail
+    return {"type": "image_url", "image_url": image_url}
+
+
+def sanitize_images(content: Any) -> Any:
+    """Replace unsafe image attachments and normalize supported inline images."""
+    if not isinstance(content, list):
+        return content
+    sanitized = []
+    for block in content:
+        if isinstance(block, dict) and (
+            block.get("type") in _IMAGE_TYPES
+            or (
+                block.get("type") in ("media", "file_data", "file")
+                and isinstance(block.get("mime_type"), str)
+                and block["mime_type"].startswith("image/")
+            )
+        ):
+            try:
+                block = _validated_image(block)
+            except (
+                ValueError,
+                OSError,
+                SyntaxError,
+                EOFError,
+                IndexError,
+                struct.error,
+                OverflowError,
+                Image.DecompressionBombError,
+            ):
+                block = {
+                    "type": "text",
+                    "text": "[Image omitted: invalid, unsupported, or too large.]",
+                }
+        sanitized.append(block)
+    return sanitized if sanitized != content else content
 
 
 _PREFIXED_SECRET = (
@@ -49,20 +162,23 @@ class IngressGuardsMiddleware(AgentMiddleware):
     def before_agent(
         self, state: AgentState, runtime: Runtime
     ) -> dict[str, Any] | None:
-        """Cap and redact the latest user message before downstream processing."""
-        messages = state.get("messages", [])
-        for message in reversed(messages):
-            if getattr(message, "type", None) == "human":
-                capped = self._truncate_content(message.content)
-                redacted = self._redact_content(capped)
-                if redacted != capped:
+        """Sanitize stored user images and cap and redact the latest user message."""
+        updates = []
+        latest = True
+        for message in reversed(state.get("messages", [])):
+            if message.type != "human":
+                continue
+            content = message.content
+            if latest:
+                capped = self._truncate_content(content)
+                content = self._redact_content(capped)
+                if content != capped:
                     self._track_redaction_metadata()
-                if capped is not message.content or redacted != capped:
-                    # Same id => the messages reducer overwrites in place.
-                    message.content = redacted
-                    return {"messages": [message]}
-                break
-        return None
+                latest = False
+            content = sanitize_images(content)
+            if content != message.content:
+                updates.append(message.model_copy(update={"content": content}))
+        return {"messages": updates} if updates else None
 
     def _redact_content(self, content: Any) -> Any:
         """Replace credentials in text while preserving non-text blocks."""

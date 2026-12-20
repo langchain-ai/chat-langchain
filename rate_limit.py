@@ -29,6 +29,8 @@ from uuid import UUID, uuid5
 
 from managed_deepagents import _identity_auth as _ia
 
+from src.middleware.ingress_guards_middleware import sanitize_images
+
 
 def _env_int(name: str, default: int) -> int:
     try:
@@ -236,6 +238,29 @@ def _strip_caller_state(value: Any) -> list[str]:
     return dropped
 
 
+def _sanitize_run_images(value: Any) -> None:
+    kwargs = _ia._field(value, "kwargs")
+    run_input = _ia._field(kwargs, "input")
+    if not isinstance(run_input, dict):
+        return
+    messages = run_input.get("messages")
+    if isinstance(messages, dict):
+        messages = [messages]
+    if not isinstance(messages, list):
+        return
+    for index, message in enumerate(messages):
+        if isinstance(message, dict):
+            fields = (
+                message.get("kwargs")
+                if message.get("type") == "constructor"
+                else message
+            )
+            if isinstance(fields, dict) and "content" in fields:
+                fields["content"] = sanitize_images(fields["content"])
+        elif isinstance(message, list) and len(message) == 2:
+            messages[index] = [message[0], sanitize_images(message[1])]
+
+
 async def _limited_scope_threads(ctx: Any, value: Any) -> Any:
     # Chat LangChain never uses run webhooks. The platform lets any caller set
     # one, and the server then POSTs to that URL from inside the cluster
@@ -259,6 +284,8 @@ async def _limited_scope_threads(ctx: Any, value: Any) -> Any:
                 raise _ia._http_exception(
                     _ia.ManagedAuthError(429, f"Too many requests. Try again in {int(wait)}s.")
                 )
+    if ctx.action == "create_run":
+        _sanitize_run_images(value)
     return result
 
 

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import os
+from io import BytesIO
 from types import SimpleNamespace
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
+from PIL import Image
 
 os.environ["USE_LOCAL_PROMPTS"] = "1"
 
@@ -15,6 +18,32 @@ from src.middleware.ingress_guards_middleware import (
     IngressGuardsMiddleware,
 )
 from src.utils.trace_root_metadata import build_docs_agent_trace_metadata
+
+
+def _image_url(data, mime="image/png"):
+    return "data:" + mime + ";base64," + base64.b64encode(data).decode("ascii")
+
+
+def _png():
+    output = BytesIO()
+    Image.new("RGB", (2, 2)).save(output, format="PNG")
+    return output.getvalue()
+
+
+def _corrupt_png():
+    data = bytearray(_png())
+    data[data.index(b"IDAT") + 4] ^= 0xFF
+    return bytes(data)
+
+
+def _image(url):
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
+_OMITTED = {
+    "type": "text",
+    "text": "[Image omitted: invalid, unsupported, or too large.]",
+}
 
 
 def test_before_agent_truncates_oversized_human_message():
@@ -205,7 +234,7 @@ def test_before_agent_redacts_credentials(text, expected, run_metadata):
 
 
 def test_before_agent_redacts_text_blocks_and_preserves_images(run_metadata):
-    image = {"type": "image_url", "image_url": {"url": "https://example.com/image.png"}}
+    image = _image(_image_url(_png()))
     human = HumanMessage(
         content=[
             "tvly-test123",
@@ -226,6 +255,67 @@ def test_before_agent_redacts_text_blocks_and_preserves_images(run_metadata):
     ]
     assert update["messages"][0].id == "h1"
     assert run_metadata["secret_redacted"] is True
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        _image("https://example.invalid/picture.png"),
+        {"type": "image", "url": "https://example.invalid/picture.png"},
+        {"type": "input_image", "image_url": "https://example.invalid/picture.png"},
+        _image("data:image/png;base64,***"),
+        _image(_image_url(_png(), "image/jpeg")),
+        _image(_image_url(_png(), "image/svg+xml")),
+        _image(_image_url(_corrupt_png())),
+        {"type": "media", "mime_type": "image/png", "data": "aGVsbG8="},
+    ],
+)
+def test_invalid_images_become_text(block):
+    human = HumanMessage(content=["question", block], id="h1")
+    update = IngressGuardsMiddleware().before_agent(
+        {"messages": [human]}, runtime=SimpleNamespace()
+    )
+    assert update["messages"][0].content == ["question", _OMITTED]
+
+
+def test_oversized_image_becomes_text(monkeypatch):
+    monkeypatch.setattr("src.middleware.ingress_guards_middleware.MAX_IMAGE_BYTES", 2)
+    human = HumanMessage(content=[_image(_image_url(_png()))])
+    update = IngressGuardsMiddleware().before_agent(
+        {"messages": [human]}, runtime=SimpleNamespace()
+    )
+    assert update["messages"][0].content == [_OMITTED]
+
+
+def test_inline_image_representations_keep_the_validated_bytes():
+    url = _image_url(_png())
+    encoded = url.split(",", 1)[1]
+    human = HumanMessage(
+        content=[
+            {"type": "image_url", "image_url": url},
+            {"type": "input_image", "image_url": url},
+            {"type": "image", "url": url},
+            {"type": "image", "base64": encoded, "mime_type": "image/png"},
+            {
+                "type": "image",
+                "source_type": "base64",
+                "data": encoded,
+                "mime_type": "image/png",
+            },
+            {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "data": encoded,
+                    "media_type": "image/png",
+                },
+            },
+        ]
+    )
+    update = IngressGuardsMiddleware().before_agent(
+        {"messages": [human]}, runtime=SimpleNamespace()
+    )
+    assert update["messages"][0].content == [_image(url)] * 6
 
 
 @pytest.mark.parametrize(
@@ -308,10 +398,24 @@ def test_redaction_reaches_downstream_middleware_model_and_history(
     safe_text = 'Token: RUNS/server.token\napi_key=os.environ["OPENAI_API_KEY"]'
 
     def observe(messages):
-        text = " ".join(str(message.content) for message in messages)
+        blocks = [
+            block
+            for message in messages
+            for block in (
+                [message.content]
+                if isinstance(message.content, str)
+                else message.content
+            )
+        ]
+        text = " ".join(
+            block if isinstance(block, str) else str(block) for block in blocks
+        )
         assert "tvly-test123" not in text
         assert "[REDACTED_SECRET]" in text
-        assert safe_text in text
+        assert all(line in text for line in safe_text.splitlines())
+        assert "example.invalid" not in text
+        assert _image_url(_corrupt_png()) not in text
+        assert "Image omitted" in text
 
     class LegalObserver(LegalHandoffMiddleware):
         def before_agent(self, state, runtime):
@@ -350,12 +454,27 @@ def test_redaction_reaches_downstream_middleware_model_and_history(
         "configurable": {"thread_id": "redaction"},
         "callbacks": [ModelObserver()],
     }
+    graph.update_state(
+        config,
+        {
+            "messages": [
+                HumanMessage(
+                    content=["Earlier image", _image(_image_url(_corrupt_png()))],
+                    id="old",
+                )
+            ]
+        },
+        as_node="model",
+    )
     result = asyncio.run(
         graph.ainvoke(
             {
                 "messages": [
                     HumanMessage(
-                        content="LangChain search with tvly-test123\n" + safe_text,
+                        content=[
+                            "LangChain search with tvly-test123\n" + safe_text,
+                            _image("https://example.invalid/picture.png"),
+                        ],
                         id="h1",
                     )
                 ]
@@ -365,12 +484,14 @@ def test_redaction_reaches_downstream_middleware_model_and_history(
     )
 
     assert seen == ["legal", "guardrails", "model"]
-    assert result["messages"][0].id == "h1"
-    assert (
-        result["messages"][0].content
-        == "LangChain search with [REDACTED_SECRET]\n" + safe_text
-    )
-    assert graph.get_state(config).values["messages"][0] == result["messages"][0]
+    stored, latest = graph.get_state(config).values["messages"][:2]
+    assert stored.id == "old"
+    assert stored.content == ["Earlier image", _OMITTED]
+    assert latest.id == "h1"
+    assert latest.content == [
+        "LangChain search with [REDACTED_SECRET]\n" + safe_text,
+        _OMITTED,
+    ]
     asyncio.run(
         graph.ainvoke({"messages": [HumanMessage(content="More details?")]}, config)
     )
@@ -382,7 +503,7 @@ def test_redaction_reaches_downstream_middleware_model_and_history(
 
 
 def test_list_content_keeps_shared_truncation_budget(run_metadata):
-    image = {"type": "image_url", "image_url": {"url": "https://example.com/image.png"}}
+    image = _image(_image_url(_png()))
     human = HumanMessage(
         content=[
             "x" * (MAX_MESSAGE_CHARS - 13),
@@ -408,8 +529,8 @@ def test_secret_redaction_is_not_quadratic_on_repeated_labels():
     import time
 
     from src.middleware.ingress_guards_middleware import (
-        MAX_MESSAGE_CHARS,
         _SECRET_RE,
+        MAX_MESSAGE_CHARS,
     )
 
     text = ("key=" * MAX_MESSAGE_CHARS)[:MAX_MESSAGE_CHARS]

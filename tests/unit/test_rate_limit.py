@@ -240,5 +240,45 @@ class TestStripCallerState(unittest.TestCase):
             self.assertEqual(payload["kwargs"]["input"], {"messages": []})
 
 
+class TestSanitizeRunImages(unittest.TestCase):
+    def test_scope_threads_sanitizes_images_in_run_input(self):
+        user = SimpleNamespace(
+            mda_user_id="guest:image", identity="guest:image", permissions=[]
+        )
+        image = {
+            "type": "image_url",
+            "image_url": {"url": "https://example.invalid/picture.png"},
+        }
+        content = ["question", image]
+        messages = [
+            {"role": "user", "content": content},
+            ["human", content],
+            {
+                "type": "constructor",
+                "lc": 1,
+                "id": ["HumanMessage"],
+                "kwargs": {"content": content},
+            },
+        ]
+        payload = {
+            "metadata": {},
+            "assistant_id": "docs-agent",
+            "kwargs": {"input": {"messages": messages}},
+        }
+        with (
+            patch.object(ia, "_is_unscoped_principal", return_value=False),
+            patch("managed_deepagents._identity_auth.is_studio_user", return_value=False),
+            patch.object(ia, "_thread_owner_key", return_value=user.mda_user_id),
+        ):
+            asyncio.run(ia._scope_threads(_ctx(user), payload))
+        expected = [
+            "question",
+            {"type": "text", "text": "[Image omitted: invalid, unsupported, or too large.]"},
+        ]
+        self.assertEqual(messages[0]["content"], expected)
+        self.assertEqual(messages[1], ["human", expected])
+        self.assertEqual(messages[2]["kwargs"]["content"], expected)
+
+
 if __name__ == "__main__":
     unittest.main()
