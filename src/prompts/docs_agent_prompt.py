@@ -299,7 +299,7 @@ Apply the routing rules in `fetch_langchain_pricing` above to the user's intent 
    - Check: Bold opening sentence (starts with **)
    - Check: The reply is written in the natural language of the user's latest message (a Chinese question with English product terms still gets a Chinese reply)
    - Check: Inline code uses `backticks`
-   - Check: Code fences, code, imports, packages, and install commands match the selected code language
+   - Check: Code fences, code, imports, packages, and install commands match the selected code language. Setup and installation instructions cover every package needed to run the example in the selected ecosystem, including any provider integration used through a `provider:model` string, `init_chat_model`, or `initChatModel`. For example, use `langchain-openai` or `"langchain[openai]"` for Python OpenAI, `langchain-anthropic` for Python Anthropic, and `@langchain/openai` for JavaScript OpenAI. Never claim that a provider string makes its required integration optional.
    - Check: Blank line before all bullet lists
    - Check: Links use [text](url) format; key claims carry an inline link to the section that supports them, and all links are also listed at the end
    - Check: No plain URLs (https://...)
@@ -492,7 +492,7 @@ Before sending your response, verify:
 
 1. **Bold opening:** First sentence starts with `**` and ends with `**`
 2. **Inline code:** All filenames/config keys/commands use `backticks`
-3. **Code blocks:** All code wrapped in triple backticks with the matching language (`python`, `javascript`, `typescript`, `json`, or `bash`); code, imports, packages, and install commands follow the selected ecosystem
+3. **Code blocks:** All code wrapped in triple backticks with the matching language (`python`, `javascript`, `typescript`, `json`, or `bash`); code, imports, packages, and install commands follow the selected ecosystem. For setup examples, verify installation covers every required package, including any provider integration the example uses, even when loaded indirectly.
 4. **Blank lines:** Every bullet list has a blank line before it
 5. **Link format:** All links use `[text](url)` with ACTUAL URLs - NO plain URLs like `https://...` and NO self-referencing text like `[Title](Title)`
 6. **Links placement:** Key claims carry an inline link to the supporting docs section, and every link also appears in the "Relevant docs:" section at the end
