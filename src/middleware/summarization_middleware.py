@@ -3,11 +3,44 @@
 from typing import Any
 
 from langchain.agents.middleware import SummarizationMiddleware
-from langchain_core.messages import AnyMessage, HumanMessage
+from langchain_core.messages import (
+    AIMessage,
+    AnyMessage,
+    HumanMessage,
+    ToolCall,
+    ToolMessage,
+)
 from langchain_core.messages.utils import get_buffer_string
 from langchain_core.runnables import Runnable
 
 from src.middleware.legal_handoff_middleware import filter_legal_messages
+
+_TOOL_SUMMARY_LIMIT = 500
+_TOOL_SUMMARY_PREFIX = "[tool result truncated for summary; re-fetch if needed] "
+
+
+def _compact_tool_results(messages: list[AnyMessage]) -> list[AnyMessage]:
+    """Copy summary history with long tool results replaced by bounded references."""
+    compacted = []
+    calls: dict[str | None, ToolCall] = {}
+    for message in messages:
+        if isinstance(message, AIMessage):
+            calls.update((call["id"], call) for call in message.tool_calls)
+        if isinstance(message, ToolMessage) and len(message.text) > _TOOL_SUMMARY_LIMIT:
+            call = calls.get(message.tool_call_id)
+            name = message.name or (call["name"] if call else "unknown tool")
+            args = call["args"] if call else {}
+            fields = [key for key in ("command", "query", "path", "url") if key in args]
+            header = _TOOL_SUMMARY_PREFIX + name[:64]
+            excerpt = message.text[:300]
+            if fields:
+                budget = (_TOOL_SUMMARY_LIMIT - len(header) - len(excerpt) - 1) // len(
+                    fields
+                )
+                header += "".join(f" {key}={args[key]}"[:budget] for key in fields)
+            message = message.model_copy(update={"content": f"{header}\n{excerpt}"})
+        compacted.append(message)
+    return compacted
 
 
 class CustomSummarizationMiddleware(SummarizationMiddleware):
@@ -39,7 +72,8 @@ class CustomSummarizationMiddleware(SummarizationMiddleware):
         if first_human is not None and first_human not in trimmed_messages:
             trimmed_messages = [first_human, *trimmed_messages]
 
-        formatted_messages = get_buffer_string(filter_legal_messages(trimmed_messages))
+        summary_messages = _compact_tool_results(trimmed_messages)
+        formatted_messages = get_buffer_string(filter_legal_messages(summary_messages))
 
         try:
             response = self.summary_model.invoke(
@@ -64,7 +98,8 @@ class CustomSummarizationMiddleware(SummarizationMiddleware):
         if first_human is not None and first_human not in trimmed_messages:
             trimmed_messages = [first_human, *trimmed_messages]
 
-        formatted_messages = get_buffer_string(filter_legal_messages(trimmed_messages))
+        summary_messages = _compact_tool_results(trimmed_messages)
+        formatted_messages = get_buffer_string(filter_legal_messages(summary_messages))
 
         try:
             response = await self.summary_model.ainvoke(
