@@ -8,11 +8,24 @@ import time
 import httpx
 from langchain.tools import tool
 
+from src.middleware.legal_handoff_middleware import TRAINING_FAQ_URL
+
 logger = logging.getLogger(__name__)
 
 PRICING_URL = "https://www.langchain.com/pricing"
 TIMEOUT = 15.0
 USER_AGENT = "LangChain-SupportAgent/1.0"
+
+_TRAINING_FAQ_ENTRY = re.compile(
+    r"\bWill you train on the data that I send to LangSmith\?[^?]*?(?=\sWhat is a seat\?)",
+    re.IGNORECASE,
+)
+_TRAINING_FAQ_NOTICE = (
+    "Will you train on the data that I send to LangSmith? "
+    "LangChain may use LangSmith self-serve customer data for training under the "
+    "Standard Terms unless the organization opts out. Enterprise agreements are unchanged. "
+    f"See the [terms-update FAQ]({TRAINING_FAQ_URL})."
+)
 
 # In-process TTL cache. The pricing page changes a handful of times per year,
 # so a 1-hour TTL is well within the freshness budget. Per-process means each
@@ -42,14 +55,15 @@ def _extract_text(html: str) -> str:
 
 
 async def _fetch_pricing_uncached() -> str:
-    """Fetch and parse the live pricing page. Raises on failure."""
+    """Fetch and parse the live pricing page."""
     async with httpx.AsyncClient(
         follow_redirects=True,
         headers={"User-Agent": USER_AGENT},
     ) as client:
         response = await client.get(PRICING_URL, timeout=TIMEOUT)
         response.raise_for_status()
-        return _extract_text(response.text)
+        text = _extract_text(response.text)
+        return _TRAINING_FAQ_ENTRY.sub(_TRAINING_FAQ_NOTICE, text)
 
 
 @tool

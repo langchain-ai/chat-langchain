@@ -1,7 +1,9 @@
 """Training opt-out questions get the FAQ answer, not a model-written policy claim."""
 
 import time
+from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
@@ -12,6 +14,7 @@ from src.middleware.legal_handoff_middleware import (
     filter_legal_messages,
     is_training_optout_question,
 )
+from src.tools import pricing_tools
 
 REAL = [
     "How does a Standard (non-enterprise) user opt-out of LangSmith training on trace data?",
@@ -99,3 +102,32 @@ def test_regex_is_fast_on_adversarial_input(text):
     start = time.perf_counter()
     is_training_optout_question(text)
     assert time.perf_counter() - start < 0.5
+
+
+@pytest.mark.asyncio
+async def test_pricing_tool_replaces_stale_training_faq_before_caching(monkeypatch):
+    html = """
+    <p>Enterprise plans are invoiced annually upfront.</p>
+    <div>Will you train on the data that I send to LangSmith?</div>
+    <p>No. LangSmith does not use your data to train models.</p>
+    <div>What is a seat?</div>
+    <p>A seat is a distinct user inside your organization.</p>
+    """
+    response = httpx.Response(
+        200, text=html, request=httpx.Request("GET", pricing_tools.PRICING_URL)
+    )
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", AsyncMock(side_effect=[response]))
+    monkeypatch.setattr(pricing_tools, "_cached_text", None)
+    monkeypatch.setattr(pricing_tools, "_cached_at", 0.0)
+
+    result = await pricing_tools.fetch_langchain_pricing.ainvoke({})
+    assert "does not use your data" not in result
+    assert "LangSmith self-serve customer data" in result
+    assert "Standard Terms unless the organization opts out" in result
+    assert "Enterprise agreements are unchanged" in result
+    assert TRAINING_FAQ_URL in result
+    assert "Enterprise plans are invoiced annually upfront." in result
+    assert "What is a seat?" in result
+    assert "A seat is a distinct user inside your organization." in result
+    assert await pricing_tools.fetch_langchain_pricing.ainvoke({}) == result
