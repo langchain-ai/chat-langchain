@@ -7,7 +7,7 @@ import httpx
 import pytest
 from langchain.agents import create_agent
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.graph.message import add_messages
 
 from src.middleware.link_validation_middleware import LinkValidationMiddleware
@@ -126,7 +126,8 @@ async def test_http_failures_are_distinguishable_and_not_cached(error):
 async def test_tool_calls_and_non_ai_messages_are_unchanged():
     messages = [
         AIMessage(
-            content=BAD, tool_calls=[{"name": "research", "args": {}, "id": "call"}]
+            content=f"{BAD} gpt-4.1",
+            tool_calls=[{"name": "research", "args": {}, "id": "call"}],
         ),
         HumanMessage(content=BAD),
         AIMessage(content="No links"),
@@ -762,3 +763,59 @@ async def test_component_markup_outside_full_page_translations_is_unchanged(
         None,
     )
     assert result is None
+
+
+@pytest.mark.asyncio
+async def test_final_answer_grounds_model_ids_in_user_messages_and_docs():
+    docs = ToolMessage(
+        name="read_integration_page",
+        tool_call_id="docs",
+        content=(
+            "Page: https://docs.langchain.com/oss/python/integrations/chat/openai\n"
+            "Title: ChatOpenAI\n"
+            "```python\nclient = ChatOpenAI(model='gpt-4.1', temperature=0)\n```\n"
+            "`gemini-2.5-flash-lite`, `anthropic:claude-sonnet-4-5`, "
+            "`ollama:llama3.2` and `mistralai:mistral-large-latest`."
+        ),
+    )
+    code = (
+        "```python\nclient = ChatOpenAI(model='gpt-4o', temperature=0)\n"
+        "other = ChatOpenAI(model='gpt-4o', temperature=1)\n```"
+    )
+    prose = (
+        "Keep `openai:o3-mini`, `anthropic:claude-sonnet-4-5`, `llama3.2`, "
+        "and `mistralai:mistral-large-latest`. "
+        "Check `gemini-2.5-flash`, `bedrock:claude-sonnet-4-5`, and `o4-mini`."
+    )
+    answer = AIMessage(
+        id="answer",
+        content=[{"type": "text", "text": code, "extra": True}, prose],
+    )
+    messages = [
+        HumanMessage(content="I already use o3-mini."),
+        AIMessage(content="You could use gemini-2.5-flash."),
+        ToolMessage(
+            name="search_support_articles", content="o4-mini", tool_call_id="kb"
+        ),
+        docs,
+        answer,
+    ]
+    result = await LinkValidationMiddleware().aafter_model({"messages": messages}, None)
+    final = add_messages(messages, result["messages"])[-1]
+    assert final.content == [
+        {
+            "type": "text",
+            "text": (
+                "```python\nclient = ChatOpenAI(model='gpt-4.1', temperature=0)\n"
+                "other = ChatOpenAI(model='<model-id-from-docs>', temperature=1)\n```"
+            ),
+            "extra": True,
+        },
+        (
+            "Keep `openai:o3-mini`, `anthropic:claude-sonnet-4-5`, `llama3.2`, "
+            "and `mistralai:mistral-large-latest`. "
+            "Check `<model-id-from-docs>`, `<model-id-from-docs>`, "
+            "and `<model-id-from-docs>`.\n\n"
+            "Replace `<model-id-from-docs>` with a model ID documented for your use case."
+        ),
+    ]

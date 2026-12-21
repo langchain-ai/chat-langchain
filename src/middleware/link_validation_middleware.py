@@ -1,4 +1,4 @@
-"""Validate final-answer links without an additional model turn."""
+"""Validate final-answer links and model IDs without an additional model turn."""
 
 import asyncio
 import logging
@@ -11,6 +11,7 @@ from langchain.agents.middleware import AgentMiddleware, AgentState
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
 from langgraph.runtime import Runtime
 
+from src.middleware.search_result_trim_middleware import _is_docs_search
 from src.middleware.tool_retry_middleware import FILESYSTEM_TOOL
 from src.tools.anchor_tools import resolve_fragments
 from src.tools.link_check_tools import (
@@ -44,6 +45,118 @@ _DOCS_HEADING = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _LIST_ITEM = re.compile(r"^\s*(?:[-+*]|\d+[.)])\s+(.*?)\s*$")
+
+_MODEL_FAMILIES = {
+    "openai": r"(?:(?:chat)?gpt-[0-9][a-z0-9]*|o[1-9][0-9]*)",
+    "anthropic": r"claude-(?:[0-9]|(?:opus|sonnet|haiku)-[0-9])[a-z0-9]*",
+    "google_genai": r"gemini-[0-9][a-z0-9]*",
+    "meta": r"(?:llama-?[0-9][a-z0-9]*|llama-guard-[0-9]+)",
+    "mistralai": r"(?:mistral-(?:tiny|small|medium|large|nemo|saba|embed|[0-9][a-z0-9]*)|mixtral-[0-9][a-z0-9]*|ministral-[0-9][a-z0-9]*|codestral)",
+}
+_MODEL_SUFFIX = r"(?:[-.][a-z0-9]+)*(?::[a-z0-9]+(?:[._-][a-z0-9]+)*)?"
+_MODEL_ID = re.compile(
+    rf"{_URL}|(?<![\w./:-])(?:(?P<provider>[a-z][a-z0-9_-]*)[:/])?"
+    rf"(?P<model>{'|'.join(f'(?P<{provider}>{pattern}{_MODEL_SUFFIX})' for provider, pattern in _MODEL_FAMILIES.items())})"
+    r"(?![\w/-]|[.:][\w-])",
+    re.IGNORECASE,
+)
+_MODEL_PROVIDER_ALIASES = {
+    "google": "google_genai",
+    "meta-llama": "meta",
+    "mistral": "mistralai",
+}
+_MODEL_PLACEHOLDER = "<model-id-from-docs>"
+_MODEL_NOTE = (
+    "Replace `<model-id-from-docs>` with a model ID documented for your use case."
+)
+_MODEL_CALL = re.compile(
+    r'^(?:\w+\s*=\s*)?(?:\w+\.)*\w+\([^\n]*?\bmodel\s*=\s*(["\'])$'
+)
+
+
+def _model_provider(match: re.Match[str]) -> str:
+    """Resolve an explicit provider or the provider associated with the family."""
+    if provider := match["provider"]:
+        provider = provider.lower()
+        return _MODEL_PROVIDER_ALIASES.get(provider, provider)
+    return next(provider for provider in _MODEL_FAMILIES if match[provider])
+
+
+def _model_call_key(line: str, match: re.Match[str]) -> tuple[str, str, str] | None:
+    """Match documented calls with the same provider and surrounding arguments."""
+    before = line[: match.start()].strip()
+    after = line[match.end() :].strip()
+    if (call := _MODEL_CALL.fullmatch(before)) and after.startswith(call[1]):
+        if after.endswith(")") and not any(
+            m["model"] for m in _MODEL_ID.finditer(after)
+        ):
+            return _model_provider(match), before, after
+    return None
+
+
+def _ground_model_ids(texts: list[str], messages: list[AnyMessage]) -> list[str]:
+    """Keep grounded identifiers and replace unsupported identifiers in answer text."""
+    if not any(m["model"] for text in texts for m in _MODEL_ID.finditer(text)):
+        return texts
+
+    supported: dict[str, set[str]] = {}
+    examples: dict[tuple[str, str, str], set[str]] = {}
+    for message in messages:
+        text = message.text
+        is_page = isinstance(message, ToolMessage) and (
+            message.name == FILESYSTEM_TOOL
+            or (
+                message.name == "read_integration_page"
+                and text.startswith("Page: https://docs.langchain.com/")
+            )
+        )
+        if not isinstance(message, HumanMessage) and not (
+            isinstance(message, ToolMessage)
+            and message.status == "success"
+            and (is_page or _is_docs_search(message.name or ""))
+        ):
+            continue
+        for match in _MODEL_ID.finditer(text):
+            if match["model"]:
+                supported.setdefault(match["model"], set()).add(_model_provider(match))
+        if is_page:
+            for fence in _CODE.finditer(text):
+                if not fence["fence"]:
+                    continue
+                for line in fence[0].splitlines():
+                    for match in _MODEL_ID.finditer(line):
+                        if match["model"] and (key := _model_call_key(line, match)):
+                            examples.setdefault(key, set()).add(match[0])
+
+    needs_placeholder = False
+    replacements = 0
+
+    def rewrite(line: str) -> str:
+        def replace(match: re.Match[str]) -> str:
+            nonlocal needs_placeholder, replacements
+            if not match["model"]:
+                return match[0]
+            providers = supported.get(match["model"], set())
+            if providers and (
+                not match["provider"] or _model_provider(match) in providers
+            ):
+                return match[0]
+            replacements += 1
+            key = _model_call_key(line, match)
+            candidates = examples.get(key, set()) if key else set()
+            if len(candidates) == 1:
+                return next(iter(candidates))
+            needs_placeholder = True
+            return _MODEL_PLACEHOLDER
+
+        return _MODEL_ID.sub(replace, line)
+
+    updated = ["".join(map(rewrite, text.splitlines(keepends=True))) for text in texts]
+    if needs_placeholder:
+        updated[-1] += "\n\n" + _MODEL_NOTE
+    if replacements:
+        logger.info("Replaced %d unsupported final-answer model IDs", replacements)
+    return updated
 
 
 def _url(match: re.Match) -> str:
@@ -396,12 +509,12 @@ def _remove_invalid_prose(text: str, invalid: set[str]) -> str:
 
 
 class LinkValidationMiddleware(AgentMiddleware):
-    """Check URLs in the final model message with a fail-open budget."""
+    """Check links and model IDs in the final model message."""
 
     async def aafter_model(
         self, state: AgentState, runtime: Runtime
     ) -> dict[str, Any] | None:
-        """Format page translations and validate final-answer links."""
+        """Format translations and validate final-answer links and model IDs."""
         messages = state.get("messages", [])
         if not messages or not isinstance(messages[-1], AIMessage):
             return None
@@ -428,7 +541,9 @@ class LinkValidationMiddleware(AgentMiddleware):
                 text = _render_translation(text, labels)
             return _canonicalize_links(text)
 
-        canonical_texts = [prepare(text) for text in texts]
+        canonical_texts = _ground_model_ids(
+            [prepare(text) for text in texts], messages[:-1]
+        )
         urls = list(
             dict.fromkeys(
                 _url(m)
