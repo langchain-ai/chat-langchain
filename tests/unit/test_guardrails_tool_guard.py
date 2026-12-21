@@ -3,6 +3,7 @@
 import unittest
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
 from langchain.agents.middleware import ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage, ToolMessage
 
@@ -235,6 +236,12 @@ def test_model_requests_filter_unavailable_tools():
                     return handler(request)
 
                 return await mw.awrap_model_call(req, async_handler)
+
+            if mode == "classifier_error":
+                with pytest.raises(RuntimeError, match="classifier unavailable"):
+                    asyncio.run(run())
+                assert not mw._model_tool_calls
+                continue
 
             result = (
                 mw.wrap_model_call(req, handler)

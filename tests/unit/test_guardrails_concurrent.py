@@ -85,17 +85,6 @@ def test_blocked_returns_rejection_and_discards_model_output():
     assert not result.result[0].tool_calls
 
 
-def test_classifier_error_allows():
-    async def decide(state):  # noqa: ARG001
-        raise GuardrailsClassificationError("down")
-
-    middleware = _middleware(decide)
-    result, calls, _ = asyncio.run(_run_turn(middleware))
-
-    assert result.result[0].content == "model answer"
-    assert calls["model_finished"] == 1
-
-
 def test_later_model_calls_pass_straight_through_and_stream():
     async def decide(state):  # noqa: ARG001
         return None
@@ -137,9 +126,11 @@ def test_non_concurrent_mode_still_blocks_in_before_agent():
     assert result["jump_to"] == "end"
 
 
-@pytest.mark.parametrize("decision", ["ALLOWED", "BLOCKED"])
+@pytest.mark.parametrize("decision", ["ALLOWED", "BLOCKED", "ERROR"])
 @pytest.mark.parametrize("concurrent", [True, False])
-def test_decision_metadata_persisted_on_open_spans(monkeypatch, decision, concurrent):
+def test_decision_metadata_persisted_on_open_spans(
+    monkeypatch, caplog, decision, concurrent
+):
     from src.middleware import guardrails_middleware as guardrails_module
 
     middleware = GuardrailsMiddleware.__new__(GuardrailsMiddleware)
@@ -149,9 +140,11 @@ def test_decision_metadata_persisted_on_open_spans(monkeypatch, decision, concur
     monkeypatch.setattr(guardrails_module, "ALLOWED_SAMPLE_RATE", 0)
     monkeypatch.setattr(middleware, "_add_to_dataset", AsyncMock())
     explanation = "Classification explanation."
+    unavailable = "I can’t check your request right now. Please try again shortly."
     rejection = AIMessage(content="Please ask about LangChain.")
     started = asyncio.Event()
     release = asyncio.Event()
+    cancelled = asyncio.Event()
     children = []
     parents = []
 
@@ -162,6 +155,8 @@ def test_decision_metadata_persisted_on_open_spans(monkeypatch, decision, concur
             started.set()
             if concurrent:
                 await release.wait()
+            if decision == "ERROR":
+                raise GuardrailsClassificationError(explanation)
             return {"decision": decision, "explanation": explanation}
 
     async def reject(content):
@@ -189,15 +184,24 @@ def test_decision_metadata_persisted_on_open_spans(monkeypatch, decision, concur
                 if concurrent:
                     await started.wait()
             with ls.trace("model-call") as model_run:
-                release.set()
+                if decision != "ERROR":
+                    release.set()
 
                 async def handler(request):
+                    if decision == "ERROR" and concurrent:
+                        release.set()
+                        try:
+                            await asyncio.Future()
+                        finally:
+                            cancelled.set()
                     return ModelResponse(result=[AIMessage(content="model answer")])
 
                 result = await middleware.awrap_model_call(_request(messages), handler)
         return before, result, before_run, model_run
 
-    before, result, before_run, model_run = asyncio.run(go())
+    before, result, before_run, model_run = asyncio.run(
+        asyncio.wait_for(go(), timeout=5)
+    )
     if concurrent:
         classifier_run = parents[0]
         assert classifier_run.name == "GuardrailsClassifier"
@@ -207,19 +211,31 @@ def test_decision_metadata_persisted_on_open_spans(monkeypatch, decision, concur
             assert child.end_time <= classifier_run.end_time
         assert children[0].end_time > before_run.end_time
         decision_runs = [classifier_run, model_run]
-        assert result.result == (
-            [rejection]
-            if decision == "BLOCKED"
-            else [AIMessage(content="model answer")]
-        )
+        if decision == "ERROR":
+            assert result.result == [AIMessage(content=unavailable)]
+            assert cancelled.is_set()
+        else:
+            assert result.result == (
+                [rejection]
+                if decision == "BLOCKED"
+                else [AIMessage(content="model answer")]
+            )
     else:
         decision_runs = [before_run]
-        assert before == (
-            {"messages": [rejection], "off_topic_query": True, "jump_to": "end"}
-            if decision == "BLOCKED"
-            else None
-        )
+        if decision == "ERROR":
+            assert before["jump_to"] == "end"
+            assert before["messages"] == [AIMessage(content=unavailable)]
+        else:
+            assert before == (
+                {"messages": [rejection], "off_topic_query": True, "jump_to": "end"}
+                if decision == "BLOCKED"
+                else None
+            )
     for run in decision_runs:
         metadata = persisted[run.id]["extra"]["metadata"]
         assert metadata["guardrails_result"] == decision
         assert metadata["guardrails_explanation"] == explanation
+    if decision == "ERROR":
+        errors = [record for record in caplog.records if record.levelname == "ERROR"]
+        assert len(errors) == 1
+        assert "Guardrails classification unavailable" in errors[0].message
