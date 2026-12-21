@@ -7,6 +7,7 @@ import pytest
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command
 
+from src.middleware.docs_read_cleanup_middleware import DocsReadCleanupMiddleware
 from src.middleware.search_result_trim_middleware import SearchResultTrimMiddleware
 
 
@@ -22,10 +23,10 @@ def search_payload():
 
 
 def invoke_middleware(
-    message, tool_name="search_docs_by_lang_chain", asynchronous=False
+    message, tool_name="search_docs_by_lang_chain", asynchronous=False, middleware=None
 ):
     request = SimpleNamespace(tool_call={"name": tool_name})
-    middleware = SearchResultTrimMiddleware()
+    middleware = middleware or SearchResultTrimMiddleware()
     calls = []
 
     def handler(received):
@@ -165,3 +166,125 @@ def test_ignores_tools_that_only_contain_the_name(search_payload):
     message = ToolMessage(content=search_payload, tool_call_id="call-1")
     result = invoke_middleware(message, tool_name="search_docs_by_lang_chainx")
     assert result.content == message.content
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("text_blocks", [False, True])
+def test_docs_read_omits_component_and_keeps_prose(asynchronous, text_blocks):
+    text = (
+        "exit: 0\n--- stdout ---\n"
+        "4-Intro\n"
+        "5:export const PatternEmbed = (props) => {\n"
+        "6-  const literal = '};';\n"
+        "7-  const template = `outer ${`inner\n"
+        "8-};\n"
+        "9-`}\n"
+        "10-};\n"
+        "11-`;\n"
+        "12-  /*\n"
+        "13-};\n"
+        "14-  */\n"
+        "15-  // };\n"
+        "16-  const callback = () => {\n"
+        "17-  };\n"
+        "18-  return <div>{callback()}</div>;\n"
+        "19-};\n"
+        "20:## Core capabilities\n"
+        "21-Agents can plan.\n"
+        "22-\n"
+        "23-```jsx\n"
+        "24-export const Example = () => {\n"
+        "25-};\n"
+        "26-```\n"
+    )
+    image = {"type": "image_url", "image_url": {"url": "https://example.com/image"}}
+    content = (
+        [{"type": "text", "text": text, "extra": "keep"}, image]
+        if text_blocks
+        else text
+    )
+    message = ToolMessage(content=content, tool_call_id="read-1", artifact={"key": 1})
+    name = "query_docs_filesystem_docs_by_lang_chain"
+    result = invoke_middleware(
+        message,
+        f"langchainDocs_{name}" if text_blocks else name,
+        asynchronous,
+        DocsReadCleanupMiddleware(),
+    )
+    cleaned = result.content[0]["text"] if text_blocks else result.content
+    expected = (
+        "exit: 0\n--- stdout ---\n4-Intro\n"
+        "5:[MDX component PatternEmbed omitted (15 visible lines). "
+        "Use rg -n '^#{1,3} ' and read the relevant line range for prose.]\n"
+        "20:## Core capabilities\n21-Agents can plan.\n22-\n"
+        "23-```jsx\n24-export const Example = () => {\n25-};\n26-```\n"
+    )
+    assert cleaned == expected
+    assert message.content == content
+    assert result.model_dump(exclude={"content"}) == message.model_dump(
+        exclude={"content"}
+    )
+    if text_blocks:
+        assert result.content[0]["extra"] == "keep"
+        assert result.content[1] == image
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "",
+        "\n",
+        "\n... (output truncated)",
+        "\n--- stderr ---\nrg: read failed\n",
+        "\n--\n737:Deep Agents is an agent harness.\n",
+        "\n==> another.mdx <==\n## Next page\n",
+    ],
+)
+def test_docs_read_omits_visible_fragment_and_preserves_output_boundary(tail):
+    message = ToolMessage(
+        content="## Overview\nexport const PatternEmbed = () => {\n  const text = 'partial"
+        + tail,
+        tool_call_id="read-1",
+    )
+    result = invoke_middleware(
+        message,
+        "query_docs_filesystem_docs_by_lang_chain",
+        middleware=DocsReadCleanupMiddleware(),
+    )
+    assert result.content == (
+        "## Overview\n[MDX component PatternEmbed omitted (2 visible lines). "
+        "Use rg -n '^#{1,3} ' and read the relevant line range for prose.]" + tail
+    )
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_docs_read_cleanup_passes_through_other_tools_and_commands(asynchronous):
+    message = ToolMessage(
+        content="export const Example = () => {", tool_call_id="read-1"
+    )
+    command = Command(update={"messages": []})
+    middleware = DocsReadCleanupMiddleware()
+    assert invoke_middleware(message, "read_file", asynchronous, middleware) is message
+    assert (
+        invoke_middleware(
+            command,
+            "query_docs_filesystem_docs_by_lang_chain",
+            asynchronous,
+            middleware,
+        )
+        is command
+    )
+
+
+def test_docs_read_keeps_disjoint_rg_matches_after_component_declaration():
+    message = ToolMessage(
+        content="5:export const PatternEmbed = () => {\n737:Deep Agents is an agent harness.\n",
+        tool_call_id="read-1",
+    )
+    result = invoke_middleware(
+        message,
+        "query_docs_filesystem_docs_by_lang_chain",
+        middleware=DocsReadCleanupMiddleware(),
+    )
+    assert "PatternEmbed omitted (1 visible lines)" in result.content
+    assert result.content.endswith("737:Deep Agents is an agent harness.\n")
