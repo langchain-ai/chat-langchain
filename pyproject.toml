@@ -23,6 +23,7 @@ dependencies = [
     "langsmith>=0.14.16",
     "managed-deepagents==0.11.1",
     "langchain-fireworks>=1.7.0",
+    "pillow>=12.2.0",
 ]
 
 
