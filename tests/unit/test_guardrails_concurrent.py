@@ -222,4 +222,6 @@ def test_decision_metadata_persisted_on_open_spans(monkeypatch, decision, concur
     for run in decision_runs:
         metadata = persisted[run.id]["extra"]["metadata"]
         assert metadata["guardrails_result"] == decision
-        assert metadata["guardrails_explanation"] == explanation
+        assert metadata["guardrails_explanation"] == (
+            "allowed" if decision == "ALLOWED" else explanation
+        )

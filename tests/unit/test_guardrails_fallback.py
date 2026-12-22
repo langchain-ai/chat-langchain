@@ -110,7 +110,7 @@ def test_guardrails_all_failed_classification_allows_main_agent(monkeypatch):
 def test_guardrails_allowed_decisions_continue_and_record_metadata(
     monkeypatch, decision
 ):
-    model = FakeStructuredModel([{"decision": decision}])
+    model = FakeStructuredModel([{"decision": decision, "explanation": ""}])
     middleware = _middleware_with_models(("primary", model))
     run_tree = SimpleNamespace(metadata={})
     monkeypatch.setattr(guardrails_module.ls, "get_current_run_tree", lambda: run_tree)
@@ -127,7 +127,7 @@ def test_guardrails_allowed_decisions_continue_and_record_metadata(
 
     assert result is None
     assert run_tree.metadata["guardrails_result"] == "ALLOWED"
-    assert run_tree.metadata["guardrails_explanation"] == ""
+    assert run_tree.metadata["guardrails_explanation"] == "allowed"
     rejection.assert_not_awaited()
 
 
