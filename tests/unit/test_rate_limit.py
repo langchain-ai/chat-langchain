@@ -191,14 +191,25 @@ class TestForwardedIp(unittest.TestCase):
 
 
 class TestRecursionClamp(unittest.TestCase):
-    def test_clamps_only_large_limits(self):
-        v = {"kwargs": {"config": {"recursion_limit": 100000}}}
-        rate_limit._clamp_recursion_limit(v)
-        self.assertEqual(v["kwargs"]["config"]["recursion_limit"], 1000)
-        for keep in (100, 1000, None, "x", True):
+    def test_clamps_out_of_range_limits(self):
+        for limit, expected in ((50, 250), (100, 250), (100.5, 250), (100000, 1000)):
+            with self.subTest(limit=limit):
+                v = {"kwargs": {"config": {"recursion_limit": limit}}}
+                rate_limit._clamp_recursion_limit(v)
+                self.assertEqual(v["kwargs"]["config"]["recursion_limit"], expected)
+
+    def test_keeps_in_range_and_non_numeric_limits(self):
+        for keep in (250, 600, 1000, None, "100", True, False):
             v = {"kwargs": {"config": {"recursion_limit": keep}}}
             rate_limit._clamp_recursion_limit(v)
             self.assertEqual(v["kwargs"]["config"]["recursion_limit"], keep)
+
+    def test_keeps_missing_limit_unset(self):
+        v = {"kwargs": {"config": {}}}
+        rate_limit._clamp_recursion_limit(v)
+        self.assertNotIn("recursion_limit", v["kwargs"]["config"])
+
+    def test_accepts_other_payload_shapes(self):
         for odd in ({}, {"kwargs": None}, {"kwargs": {"config": None}}, None, []):
             rate_limit._clamp_recursion_limit(odd)  # no error
 

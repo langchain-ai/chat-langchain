@@ -186,11 +186,15 @@ def _run_webhook(value: Any) -> Any:
     return value.get("webhook") or None
 
 
-MAX_RECURSION_LIMIT = 1000  # the web app sends 250; the platform default is 1000
+# Docs-agent setup takes about 8 steps and each model round takes 9–10 more.
+# Smaller budgets can cut off ordinary support turns before they answer.
+MIN_RECURSION_LIMIT = 250
+# Keep caller budgets at or below the platform's 1000-step default.
+MAX_RECURSION_LIMIT = 1000
 
 
 def _clamp_recursion_limit(value: Any) -> None:
-    """Cap a caller-set ``config.recursion_limit`` (Dec 5 audit: guests could send 100000)."""
+    """Clamp a caller-set ``config.recursion_limit`` to the supported range."""
     if not isinstance(value, dict):
         return
     kwargs = value.get("kwargs")
@@ -200,7 +204,9 @@ def _clamp_recursion_limit(value: Any) -> None:
     limit = config.get("recursion_limit")
     if isinstance(limit, bool) or not isinstance(limit, (int, float)):
         return
-    if limit > MAX_RECURSION_LIMIT:
+    if limit < MIN_RECURSION_LIMIT:
+        config["recursion_limit"] = MIN_RECURSION_LIMIT
+    elif limit > MAX_RECURSION_LIMIT:
         config["recursion_limit"] = MAX_RECURSION_LIMIT
 
 
