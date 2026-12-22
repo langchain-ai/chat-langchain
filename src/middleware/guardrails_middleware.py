@@ -68,6 +68,9 @@ _PENDING_TTL_SECONDS = 300
 # LangGraph does not stream "messages" events for model calls tagged nostream;
 # the node's final message is still emitted when the model node finishes.
 _NOSTREAM_TAG = "nostream"
+# LangSmith never treats a conversation tagged as middleware as the agent's own,
+# so the classifier's prompt doesn't stand in for the answer in thread views.
+_CLASSIFIER_METADATA = {"ls_agent_type": "middleware"}
 
 
 def _pending_key(messages: list) -> tuple:
@@ -725,13 +728,17 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
 
         for model_index, (model_name, llm) in enumerate(self.classifier_llms):
             structured_llm = llm.with_structured_output(GuardrailsDecision)
+            parent_metadata = (var_child_runnable_config.get() or {}).get("metadata")
+            classifier_config = {
+                "callbacks": [],
+                "tags": ["guardrails"],
+                "metadata": {**(parent_metadata or {}), **_CLASSIFIER_METADATA},
+            }
 
             for attempt in range(GUARDRAILS_MAX_RETRIES + 1):
                 try:
                     result: Any = await asyncio.wait_for(
-                        structured_llm.ainvoke(
-                            prompt, config={"callbacks": [], "tags": ["guardrails"]}
-                        ),
+                        structured_llm.ainvoke(prompt, config=classifier_config),
                         timeout=GUARDRAILS_TIMEOUT_SECONDS,
                     )
                     result = _normalize_decision(result)
