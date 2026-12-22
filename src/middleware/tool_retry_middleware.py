@@ -58,6 +58,10 @@ RG_VALUE_OPTIONS = {
     "--encoding",
 }
 SHELL_WORD_PART = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|`""")
+SHELL_TOKEN = re.compile(
+    r"""(?:[^\s'"\\|;&<>()#]+|\\[^\n]|'[^']*'|"(?:\\.|[^"\\])*")+|&&|\|\||[|;]"""
+)
+SHELL_SEPARATORS = {"|", ";", "&&", "||"}
 RG_PATTERN_OPTIONS = {"-e", "--regexp"}
 RG_PATTERN_SOURCE_OPTIONS = RG_PATTERN_OPTIONS | {"-f", "--file"}
 
@@ -137,20 +141,23 @@ def _rg_recursion_indices(segment: list[re.Match[str]], words: list[str]) -> lis
     return pending
 
 
+def _shell_tokens(command: str) -> list[re.Match[str]]:
+    """Tokenize supported shell syntax without skipping unknown characters."""
+    tokens = list(SHELL_TOKEN.finditer(command))
+    end = 0
+    for token in tokens:
+        if command[end : token.start()].strip():
+            return []
+        end = token.end()
+    return [] if command[end:].strip() else tokens
+
+
 def _normalize_docs_command(command: str) -> str:
     """Repair recognized ripgrep patterns and recursion flags without rebuilding shell text."""
     if any(char in command for char in "\n\r$"):
         return command
-    token_pattern = re.compile(
-        r"""(?:[^\s'"\\|;&<>()#]+|\\[^\n]|'[^']*'|"(?:\\.|[^"\\])*")+|&&|\|\||[|;]"""
-    )
-    tokens = list(token_pattern.finditer(command))
-    end = 0
-    for token in tokens:
-        if command[end : token.start()].strip():
-            return command
-        end = token.end()
-    if command[end:].strip() or any(
+    tokens = _shell_tokens(command)
+    if any(
         part[0] == "`"
         for token in tokens
         for part in SHELL_WORD_PART.finditer(token[0])
@@ -161,7 +168,7 @@ def _normalize_docs_command(command: str) -> str:
     backtick_replacements = 0
     segments: list[list[re.Match[str]]] = [[]]
     for token in tokens:
-        if token.group() in {"|", ";", "&&", "||"}:
+        if token.group() in SHELL_SEPARATORS:
             segments.append([])
         else:
             segments[-1].append(token)
@@ -189,6 +196,49 @@ def _normalize_docs_command(command: str) -> str:
     for start, end, replacement in sorted(replacements, reverse=True):
         command = command[:start] + replacement + command[end:]
     return command
+
+
+def _has_sed_pattern_range(command: str) -> bool:
+    """Detect a sed pattern-range print at the start of a shell segment."""
+    tokens = [";", *(token[0] for token in _shell_tokens(command))]
+    for previous, program, flag, script in zip(
+        tokens, tokens[1:], tokens[2:], tokens[3:]
+    ):
+        if previous in SHELL_SEPARATORS and program == "sed" and flag == "-n":
+            words = shlex.split(script)
+            if words and re.fullmatch(
+                r"/(?:\\.|[^/\\])*/\s*,\s*/(?:\\.|[^/\\])*/\s*p", words[0]
+            ):
+                return True
+    return False
+
+
+def _annotate_heading_only(result: ToolMessage, command: str) -> ToolMessage:
+    """Append recovery guidance to a successful heading-only pattern-range read."""
+    if result.status != "success":
+        return result
+    content = result.content
+    text = result.text
+    header, separator, stdout = text.partition("\n--- stdout ---\n")
+    stdout = stdout.partition("\n--- stderr ---\n")[0]
+    if (
+        header != "exit: 0"
+        or not separator
+        or not re.fullmatch(r"#{1,6}[ \t]+\S[^\r\n]*", stdout.strip())
+        or not _has_sed_pattern_range(command)
+    ):
+        return result
+
+    note = (
+        "The sed range may have ended on the heading because its end pattern also "
+        "matched that line. Find the heading with rg -n, then read the section "
+        "with a numeric range such as sed -n 'N,Mp'."
+    )
+    if isinstance(content, str):
+        return result.model_copy(update={"content": content + "\n\n" + note})
+    return result.model_copy(
+        update={"content": [*content, {"type": "text", "text": note}]}
+    )
 
 
 # Docs MCP tools whose rare stalled calls are worth hedging. Prod (Nov 17-23):
@@ -409,10 +459,9 @@ class ToolRetryMiddleware(AgentMiddleware[AgentState]):
         request: ToolCallRequest,
         handler,
     ) -> ToolMessage | Command:
-        if (
-            self._tool_name(request)
-            == "langchainDocs_query_docs_filesystem_docs_by_lang_chain"
-        ):
+        """Retry tool calls and annotate incomplete docs section reads."""
+        command = None
+        if self._tool_name(request) == FILESYSTEM_TOOL:
             args = request.tool_call.get("args", {})
             command = args.get("command")
             if isinstance(command, str):
@@ -435,7 +484,7 @@ class ToolRetryMiddleware(AgentMiddleware[AgentState]):
 
         for attempt in range(1, self.max_attempts + 1):
             try:
-                return await self._call(request, handler)
+                result = await self._call(request, handler)
             except Exception as error:
                 last_error = error
                 tool_name = self._tool_name(request)
@@ -481,6 +530,10 @@ class ToolRetryMiddleware(AgentMiddleware[AgentState]):
                     request,
                     self._final_error_content(request, error),
                 )
+            else:
+                if isinstance(command, str) and isinstance(result, ToolMessage):
+                    return _annotate_heading_only(result, command)
+                return result
 
         # Defensive fallback; loop should always return on success or final error.
         assert last_error is not None
