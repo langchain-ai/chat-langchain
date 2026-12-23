@@ -23,6 +23,70 @@ def _req(name, call_id, args=None):
 
 
 class TestToolGuard(unittest.IsolatedAsyncioTestCase):
+    async def test_docs_filesystem_validates_dispatched_command(self):
+        name = "langchainDocs_query_docs_filesystem_docs_by_lang_chain"
+        call_id = "docs-read"
+        mw = _mw()
+        mw._remember_tool_calls(
+            AIMessage(
+                content="",
+                tool_calls=[{"name": name, "id": call_id, "args": {}}],
+            )
+        )
+
+        for command in (
+            "head -80 /oss/python/overview.mdx /langsmith/home.mdx",
+            "cat /build-overview.mdx /use-these-docs.mdx",
+            "rg -C 4 'stream subgraph' /api-reference",
+            "rg -n 'endpoint' /openapi/",
+            "rg -il 'prompt | /elsewhere/../example' / | head -20",
+            "sed -n '10,20p' /oss/python/overview.mdx",
+        ):
+            with self.subTest(command=command):
+                request = _req(name, call_id, {"command": command})
+                handler = AsyncMock(return_value="docs contents")
+                self.assertEqual(
+                    await mw.awrap_tool_call(request, handler), "docs contents"
+                )
+                handler.assert_awaited_once_with(request)
+
+        for args in (
+            {},
+            {"command": 12},
+            {"command": ""},
+            {"command": "rg 'unfinished /oss"},
+            {"command": "head -20"},
+            {"command": "cat /oss/page.mdx /elsewhere/sample.mdx"},
+            {"command": "head /oss/../overview.mdx"},
+            {"command": "rg -il sample /oss-other"},
+            {"command": "rg -in sample /"},
+            {"command": "rg --unknown sample /oss"},
+            {"command": "rg sample"},
+            {"command": "rg -il sample / | head /elsewhere/sample.mdx"},
+            {"command": "cat /oss/page.mdx; cat /elsewhere/sample.mdx"},
+            {"command": "cat /oss/page.mdx && echo sample"},
+        ):
+            with self.subTest(args=args):
+                request = _req(name, call_id, args)
+                handler = AsyncMock()
+                with self.assertLogs(
+                    "src.middleware.guardrails_middleware", level="WARNING"
+                ) as logs:
+                    out = await mw.awrap_tool_call(request, handler)
+                self.assertEqual(
+                    [record.getMessage() for record in logs.records],
+                    ["Guardrails refused docs filesystem command"],
+                )
+                self.assertIsInstance(out, ToolMessage)
+                self.assertEqual(out.status, "error")
+                self.assertEqual(out.name, name)
+                self.assertEqual(out.tool_call_id, call_id)
+                self.assertEqual(
+                    out.content,
+                    "Error: that path is outside the documentation tree and was not run.",
+                )
+                handler.assert_not_called()
+
     async def test_blocks_file_tools_even_when_model_made_the_call(self):
         mw = _mw()
         mw._remember_tool_calls(

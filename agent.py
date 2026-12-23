@@ -45,6 +45,7 @@ docs_agent_middleware = [
     # Legal and contract questions (DPA, SCC, BAA, amendments) get a fixed
     # handoff before the classifier or model can confirm legal terms.
     LegalHandoffMiddleware(),
+    tool_retry_middleware,
     GuardrailsMiddleware(
         model=GUARDRAILS_MODEL.id,
         fallback_model=DEFAULT_MODEL.id,
@@ -59,7 +60,6 @@ docs_agent_middleware = [
         summary_prompt=context_summary_prompt,
         trim_tokens_to_summarize=None,
     ),
-    tool_retry_middleware,
     # Docs search returns whole chunks; keep metadata plus short snippets
     # (pages are read with the filesystem tool anyway).
     SearchResultTrimMiddleware(),
