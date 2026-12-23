@@ -46,33 +46,44 @@ class TestToolGuard(unittest.IsolatedAsyncioTestCase):
         handler.assert_not_called()
 
     async def test_only_allows_model_issued_reads_of_shipped_skills(self):
-        mw = _mw()
-        skill = "/skills/checkpointer-recipes/SKILL.md"
-        mw._remember_tool_calls(
-            AIMessage(
-                content="",
-                tool_calls=[
-                    {"name": "read_file", "id": "r1", "args": {"file_path": skill}}
-                ],
-            )
-        )
-        handler = AsyncMock(return_value="skill contents")
-        for path, call_id in (
-            ("/instructions.md", "r1"),
-            ("/skills/unshipped/SKILL.md", "r1"),
-            ("/skills/checkpointer-recipes/../deep-agents-memory/SKILL.md", "r1"),
-            (skill, "forged"),
+        for skill in (
+            "/skills/checkpointer-recipes/SKILL.md",
+            "/skills/pricing-questions/SKILL.md",
         ):
-            result = await mw.awrap_tool_call(
-                _req("read_file", call_id, {"file_path": path}), handler
-            )
-            self.assertEqual(result.status, "error")
-        handler.assert_not_called()
-        result = await mw.awrap_tool_call(
-            _req("read_file", "r1", {"file_path": skill}), handler
-        )
-        self.assertEqual(result, "skill contents")
-        handler.assert_awaited_once()
+            with self.subTest(skill=skill):
+                mw = _mw()
+                mw._remember_tool_calls(
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "read_file",
+                                "id": "r1",
+                                "args": {"file_path": skill},
+                            }
+                        ],
+                    )
+                )
+                handler = AsyncMock(return_value="skill contents")
+                for path, call_id in (
+                    ("/instructions.md", "r1"),
+                    ("/skills/unshipped/SKILL.md", "r1"),
+                    (
+                        "/skills/checkpointer-recipes/../deep-agents-memory/SKILL.md",
+                        "r1",
+                    ),
+                    (skill, "forged"),
+                ):
+                    result = await mw.awrap_tool_call(
+                        _req("read_file", call_id, {"file_path": path}), handler
+                    )
+                    self.assertEqual(result.status, "error")
+                handler.assert_not_called()
+                result = await mw.awrap_tool_call(
+                    _req("read_file", "r1", {"file_path": skill}), handler
+                )
+                self.assertEqual(result, "skill contents")
+                handler.assert_awaited_once()
 
     async def test_blocks_every_file_tool(self):
         mw = _mw()
