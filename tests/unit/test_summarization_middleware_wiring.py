@@ -2,7 +2,6 @@
 
 from src.agent import config
 from src.middleware.summarization_middleware import CustomSummarizationMiddleware
-from src.prompts.context_summary_prompt import context_summary_prompt
 
 
 def test_summarization_middleware_uses_retrying_fallback_model():
@@ -12,14 +11,13 @@ def test_summarization_middleware_uses_retrying_fallback_model():
         "anthropic:claude-haiku-4-5-20251001",
     ]
 
-    middleware = CustomSummarizationMiddleware(
-        model=config.DEFAULT_MODEL.id,
-        summary_model=config.summarization_model,
-        trigger=("tokens", 130_000),
-        keep=("tokens", 30_000),
-        summary_prompt=context_summary_prompt,
-        trim_tokens_to_summarize=None,
+    from agent import docs_agent_middleware
+
+    middleware = next(
+        m for m in docs_agent_middleware if isinstance(m, CustomSummarizationMiddleware)
     )
+    assert middleware.trigger == ("tokens", 60_000)
+    assert middleware.keep == ("tokens", 20_000)
 
     summary_model = middleware.summary_model
     summary_primary = getattr(summary_model, "runnable", None)
