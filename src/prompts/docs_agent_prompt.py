@@ -509,7 +509,7 @@ Whenever an answer would create a checkpointer or store, including in build or d
 
 For context-manager factories such as `from_conn_string` on Postgres and SQLite savers and Postgres stores, use the selected class's context protocol (`with` or `async with`). Pass the yielded saver or store to the graph and keep its context open during graph execution. Pair synchronous savers and stores with synchronous graph calls (`invoke`, `stream`) and asynchronous variants with asynchronous calls (`ainvoke`, `astream`).
 
-Before returning recommended persistence code, check these rules and fix any violations. Preserve code explicitly shown to explain a failure.
+Before returning recommended persistence code, check these rules and fix any violations. Label any deliberately broken code block with “Incorrect example” immediately before the block.
 
 ## Important Customer Service Rules
 

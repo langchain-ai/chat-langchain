@@ -16,6 +16,9 @@ from src.middleware.guardrails_middleware import GuardrailsMiddleware
 from src.middleware.ingress_guards_middleware import IngressGuardsMiddleware
 from src.middleware.legal_handoff_middleware import LegalHandoffMiddleware
 from src.middleware.link_validation_middleware import LinkValidationMiddleware
+from src.middleware.persistence_validation_middleware import (
+    PersistenceValidationMiddleware,
+)
 from src.middleware.reply_language_middleware import ReplyLanguageMiddleware
 from src.middleware.search_result_trim_middleware import SearchResultTrimMiddleware
 from src.middleware.summarization_middleware import CustomSummarizationMiddleware
@@ -66,6 +69,7 @@ docs_agent_middleware = [
     # Short non-Latin-script questions with English terms got English replies
     # despite the prompt rule; name the reply language per model call.
     ReplyLanguageMiddleware(),
+    PersistenceValidationMiddleware(),
     ToolNameRepairMiddleware(),
     # Runs the pinned arm's primary model, then its fallback chain.
     model_fallback_middleware,
