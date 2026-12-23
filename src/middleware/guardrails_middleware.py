@@ -4,6 +4,8 @@ import asyncio
 import logging
 import os
 import random
+import re
+import shlex
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal
@@ -26,6 +28,7 @@ from langsmith import Client
 from typing_extensions import NotRequired, TypedDict
 
 from src.middleware.legal_handoff_middleware import filter_legal_messages
+from src.middleware.tool_retry_middleware import FILESYSTEM_TOOL
 from src.prompts.guardrails_prompts import (
     fallback_rejection_message as _FALLBACK_REJECTION_MESSAGE,
 )
@@ -123,6 +126,94 @@ _SKILL_FILES = (
 # Tool calls the model produced, by id, so client-forged calls (e.g. an AI message
 # with tool_calls sent as run input) are refused instead of executed.
 _MODEL_TOOL_CALL_TTL_SECONDS = 3600.0
+
+
+_DOCS_WORD = r"""(?:[a-zA-Z0-9_./:+,-]+|'[^']*'|"(?:[^"\\$`]|\\["\\`$])*")"""
+_DOCS_STAGE = rf"{_DOCS_WORD}(?:[ \t]+{_DOCS_WORD})*"
+_DOCS_COMMAND = re.compile(rf"{_DOCS_STAGE}(?:[ \t]*\|[ \t]*{_DOCS_STAGE})?")
+_DOCS_TOKEN = re.compile(rf"{_DOCS_WORD}|\|")
+_DOCS_PATH = re.compile(
+    r"/(?:oss|langsmith|api-reference|openapi)(?:/[a-zA-Z0-9_.-]+)*/?"
+    r"|/(?:build-overview|use-these-docs)\.mdx"
+)
+_HEAD_LINES = re.compile(r"-[0-9]+")
+_RG_FLAGS = re.compile(r"-[inlFSsw]+")
+_ROOT_RG_FLAGS = {"-l", "-il", "-li"}
+
+
+def _docs_search_allowed(args: list[str]) -> bool:
+    """Validate supported ripgrep options, a positional pattern, and explicit paths."""
+    index = 0
+    while index < len(args) and args[index].startswith("-"):
+        flag = args[index]
+        index += 1
+        if flag == "-C":
+            if index == len(args) or not re.fullmatch(r"[0-9]+", args[index]):
+                return False
+            index += 1
+        elif not _RG_FLAGS.fullmatch(flag):
+            return False
+
+    if len(args) < index + 2:
+        return False
+    paths = args[index + 1 :]
+    if "/" in paths:
+        return paths == ["/"] and index == 1 and args[0] in _ROOT_RG_FLAGS
+    return all(_docs_path_allowed(path) for path in paths)
+
+
+def _docs_path_allowed(path: str) -> bool:
+    """Allow only explicit virtual documentation paths without dot segments."""
+    return bool(_DOCS_PATH.fullmatch(path)) and not {".", ".."}.intersection(
+        path.split("/")
+    )
+
+
+def _docs_command_allowed(command: Any) -> bool:
+    """Validate the complete docs command before sending it to MCP."""
+    if not isinstance(command, str) or any(
+        not char.isprintable() and char != "\t" for char in command
+    ):
+        return False
+    command = command.strip(" \t")
+    if not _DOCS_COMMAND.fullmatch(command):
+        return False
+
+    stages: list[list[str]] = [[]]
+    for token in _DOCS_TOKEN.findall(command):
+        if token == "|":
+            stages.append([])
+        else:
+            stages[-1].append(shlex.split(token)[0])
+
+    executable, *args = stages[0]
+    if len(stages) == 2:
+        tail, *tail_args = stages[1]
+        if (
+            executable != "rg"
+            or tail != "head"
+            or (
+                tail_args
+                and (len(tail_args) != 1 or not _HEAD_LINES.fullmatch(tail_args[0]))
+            )
+        ):
+            return False
+
+    if executable == "rg":
+        return _docs_search_allowed(args)
+    if executable == "head" and args and _HEAD_LINES.fullmatch(args[0]):
+        args = args[1:]
+    elif executable == "sed":
+        if (
+            len(args) != 3
+            or args[0] != "-n"
+            or not re.fullmatch(r"[0-9]+,[0-9]+p", args[1])
+        ):
+            return False
+        args = args[2:]
+    elif executable not in {"cat", "head"}:
+        return False
+    return bool(args) and all(_docs_path_allowed(path) for path in args)
 
 
 def _seen_at(entry: Any) -> float:
@@ -462,6 +553,16 @@ class GuardrailsMiddleware(AgentMiddleware[GuardrailsState]):
             )
             return ToolMessage(
                 content="Error: this tool call was not made by the assistant and was not run.",
+                tool_call_id=call_id or "",
+                name=name,
+                status="error",
+            )
+        if name == FILESYSTEM_TOOL and not _docs_command_allowed(
+            (call.get("args") or {}).get("command")
+        ):
+            logger.warning("Guardrails refused docs filesystem command")
+            return ToolMessage(
+                content="Error: that path is outside the documentation tree and was not run.",
                 tool_call_id=call_id or "",
                 name=name,
                 status="error",
