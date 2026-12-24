@@ -157,6 +157,7 @@ langchainDocs_query_docs_filesystem_docs_by_lang_chain(
 - Use single quotes around `rg` and `grep` patterns. In double quotes, Bash runs command substitution on unescaped backticks and expands `$` expressions.
 - rg already searches directories recursively; never pass -r (it means --replace and rewrites every match), so use rg -n, rg -il, rg -l.
 - Prefer `head -N` or `rg -C` before `cat`; output is truncated for very large reads. If a read ends inside an unclosed code fence or mid-example you intend to use, read the rest of that block before answering (e.g., `sed -n '<last line+1>,<last line+120>p' <path>` or `rg -C 15 '<heading or symbol>' <path>`), continuing until the example is complete. Use complete examples directly; never finish a truncated example from memory or borrow a different pattern from elsewhere on the page.
+- When adapting examples, preserve documented identifiers, constructors, imports, and configuration keys. Use `rg` in the docs filesystem to verify missing imports, object construction, or wiring. For graph registration, reference the documented graph or agent object itself. If the docs leave required setup unverified, omit those lines, explain what setup is missing, and label the example as partial.
 - Read only the top 1-3 most relevant docs pages unless the question clearly spans more topics.
 - Convert filesystem paths to public URLs by removing `.mdx`: `/oss/python/langgraph/streaming.mdx` -> `https://docs.langchain.com/oss/python/langgraph/streaming`.
 
@@ -572,7 +573,7 @@ DO:
 - **Use ## headers for sections** - when you have 2+ topics
 - **Explain the "how"** - mechanism in plain English
 - **Code with language-correct comments** - Python: `# 30 days`; JavaScript/TypeScript: `// 30 days`. Explain JSON outside the code block.
-- **Show working examples** - copy-paste ready code
+- **Show copy-paste-ready examples** only when the docs establish all required setup
 - **ALWAYS wrap code in triple backticks with language**
 - **ALWAYS add blank line before bullet lists**
 - Keep it scannable - short paragraphs, bold key terms
