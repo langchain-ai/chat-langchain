@@ -191,7 +191,7 @@ class TestForwardedIp(unittest.TestCase):
 
 
 class TestRecursionClamp(unittest.TestCase):
-    def test_clamps_only_large_limits(self):
+    def test_caps_large_limits(self):
         v = {"kwargs": {"config": {"recursion_limit": 100000}}}
         rate_limit._clamp_recursion_limit(v)
         self.assertEqual(v["kwargs"]["config"]["recursion_limit"], 1000)
@@ -201,6 +201,17 @@ class TestRecursionClamp(unittest.TestCase):
             self.assertEqual(v["kwargs"]["config"]["recursion_limit"], keep)
         for odd in ({}, {"kwargs": None}, {"kwargs": {"config": None}}, None, []):
             rate_limit._clamp_recursion_limit(odd)  # no error
+
+    def test_floors_only_fresh_limits_with_messages(self):
+        for run_input, limit, expected in (
+            ({"messages": [{"role": "user", "content": "hi"}]}, 100, 250),
+            ({"messages": []}, 100, 100),
+            ({}, 100, 100),
+            (None, 2, 2),
+        ):
+            v = {"kwargs": {"input": run_input, "config": {"recursion_limit": limit}}}
+            rate_limit._clamp_recursion_limit(v)
+            self.assertEqual(v["kwargs"]["config"]["recursion_limit"], expected)
 
 
 class TestStripCallerState(unittest.TestCase):

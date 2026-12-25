@@ -186,11 +186,12 @@ def _run_webhook(value: Any) -> Any:
     return value.get("webhook") or None
 
 
-MAX_RECURSION_LIMIT = 1000  # the web app sends 250; the platform default is 1000
+MIN_FRESH_RECURSION_LIMIT = 250
+MAX_RECURSION_LIMIT = 1000  # the platform default is 1000
 
 
 def _clamp_recursion_limit(value: Any) -> None:
-    """Cap a caller-set ``config.recursion_limit`` (Dec 5 audit: guests could send 100000)."""
+    """Bound an explicitly supplied run step budget."""
     if not isinstance(value, dict):
         return
     kwargs = value.get("kwargs")
@@ -202,6 +203,11 @@ def _clamp_recursion_limit(value: Any) -> None:
         return
     if limit > MAX_RECURSION_LIMIT:
         config["recursion_limit"] = MAX_RECURSION_LIMIT
+    elif limit < MIN_FRESH_RECURSION_LIMIT:
+        run_input = kwargs.get("input")
+        messages = run_input.get("messages") if isinstance(run_input, dict) else None
+        if isinstance(messages, list) and messages:
+            config["recursion_limit"] = MIN_FRESH_RECURSION_LIMIT
 
 
 ALLOWED_INPUT_KEYS = frozenset({"messages"})  # all the web app and docs embed send

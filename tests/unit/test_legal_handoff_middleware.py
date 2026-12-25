@@ -129,6 +129,78 @@ def test_handoff_runs_before_guardrails():
     assert types.index(LegalHandoffMiddleware) < types.index(GuardrailsMiddleware)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("research,limit", [(True, 32), (False, 17)])
+async def test_managed_graph_preserves_answers_at_low_budget(
+    monkeypatch, research, limit
+):
+    from dataclasses import replace
+
+    from langchain.agents.middleware import AgentMiddleware, ModelResponse
+    from langchain_core.messages import ToolMessage
+    from langchain_core.tools import tool
+    from managed_deepagents.runtime import compile_managed_agent_async
+
+    from agent import agent
+
+    async def allow_query(self, state, runtime):
+        return None
+
+    @tool
+    def search_docs() -> str:
+        """Return a synthetic documentation excerpt."""
+        return "LangSmith records traces."
+
+    class ResearchModel(AgentMiddleware):
+        async def awrap_model_call(self, request, handler):
+            if research and request.tools:
+                return ModelResponse(
+                    result=[
+                        AIMessage(
+                            content="",
+                            tool_calls=[
+                                {"name": "search_docs", "args": {}, "id": "search"},
+                            ],
+                        )
+                    ]
+                )
+            if research:
+                excerpt = next(
+                    m.content for m in request.messages if isinstance(m, ToolMessage)
+                )
+                return ModelResponse(result=[AIMessage(content=excerpt)])
+            return ModelResponse(result=[AIMessage(content="Use LangSmith tracing.")])
+
+    monkeypatch.setattr(GuardrailsMiddleware, "abefore_agent", allow_query)
+    definition = replace(
+        agent,
+        config={
+            **agent.config,
+            "subagents": [],
+            "tools": [search_docs],
+            "middleware": [*docs_agent_middleware, ResearchModel()],
+        },
+    )
+    graph = await compile_managed_agent_async(definition, report_telemetry=False)
+    result = await graph.ainvoke(
+        {
+            "messages": [
+                HumanMessage(
+                    content=(
+                        "1. How do I use LangSmith tracing?\n2. Can you sign our DPA?"
+                    )
+                )
+            ]
+        },
+        {"recursion_limit": limit},
+    )
+    answer = result["messages"][-1].content
+    assert answer.startswith(
+        "LangSmith records traces." if research else "Use LangSmith tracing."
+    )
+    assert "item 2 (DPA)" in answer
+
+
 def test_handoff_points_to_ticket_path_without_promising_follow_up():
     # Portal chats are unmonitored, so a follow-up only happens once the user
     # opens a ticket themselves.
