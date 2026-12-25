@@ -1,6 +1,18 @@
 """Managed Deep Agent entrypoint for Chat LangChain."""
 
+from collections.abc import Awaitable, Callable
+from typing import Annotated
+
 from deepagents.middleware.subagents import GENERAL_PURPOSE_SUBAGENT
+from langchain.agents.middleware import (
+    AgentMiddleware,
+    AgentState,
+    ModelRequest,
+    ModelResponse,
+)
+from langchain.agents.middleware.types import PrivateStateAttr
+from langchain_core.messages import SystemMessage
+from langgraph.managed.is_last_step import RemainingStepsManager
 from managed_deepagents import define_deep_agent
 
 from src.agent.config import (
@@ -25,6 +37,40 @@ from src.tools.integration_tools import read_integration_page
 from src.tools.pricing_tools import fetch_langchain_pricing
 from src.tools.pylon_tools import get_support_article_content, search_support_articles
 from src.utils.trace_root_metadata import build_docs_agent_trace_metadata
+
+
+class _StepBudgetState(AgentState):
+    remaining_steps: Annotated[int, PrivateStateAttr, RemainingStepsManager]
+
+
+class _StepBudgetMiddleware(AgentMiddleware[_StepBudgetState]):
+    """Reserve time to answer and run completion hooks."""
+
+    state_schema = _StepBudgetState
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+    ) -> ModelResponse:
+        # A tool call spends another full middleware round before the next model
+        # call, which still needs enough steps for after-model and after-agent hooks.
+        if request.state["remaining_steps"] <= 20:
+            content = request.system_message.content if request.system_message else []
+            blocks = [content] if isinstance(content, str) else content
+            request = request.override(
+                tools=[],
+                tool_choice=None,
+                system_message=SystemMessage(
+                    content=[
+                        *blocks,
+                        "Research time is up. Answer the user's request now using the "
+                        "information already available, and acknowledge any gaps.",
+                    ]
+                ),
+            )
+        return await handler(request)
+
 
 # The MCP docs tools are declared in tools/mcp.py so the managed runtime
 # owns client lifecycle and appends those tools during compilation.
@@ -70,6 +116,7 @@ docs_agent_middleware = [
     # Runs the pinned arm's primary model, then its fallback chain.
     model_fallback_middleware,
     model_retry_middleware,
+    _StepBudgetMiddleware(),
 ]
 
 agent = define_deep_agent(
