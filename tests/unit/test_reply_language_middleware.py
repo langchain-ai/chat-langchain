@@ -32,7 +32,11 @@ def test_ignores_page_note_and_code():
 
 
 def test_note_added_to_last_human_only_and_once():
-    msgs = [HumanMessage("hello"), AIMessage("hi"), HumanMessage("如果想再加上 store，该怎么写？")]
+    msgs = [
+        HumanMessage("hello"),
+        AIMessage("hi"),
+        HumanMessage("如果想再加上 store，该怎么写？"),
+    ]
     out = add_language_note(msgs)
     assert out is not msgs
     assert MARKER in out[-1].content and "Chinese" in out[-1].content
@@ -41,8 +45,12 @@ def test_note_added_to_last_human_only_and_once():
     assert add_language_note(out) is out
 
 
-def test_latest_english_message_after_chinese_gets_none():
-    msgs = [HumanMessage("如何使用"), AIMessage("..."), HumanMessage("thanks, show python code")]
+def test_latest_english_message_after_language_neutral_reply_gets_no_note():
+    msgs = [
+        HumanMessage("如何使用"),
+        AIMessage("..."),
+        HumanMessage("thanks, show python code"),
+    ]
     assert add_language_note(msgs) is msgs
 
 
@@ -50,3 +58,57 @@ def test_list_content():
     msgs = [HumanMessage(content=[{"type": "text", "text": "意图识别"}])]
     out = add_language_note(msgs)
     assert out[0].content[-1]["text"].startswith("\n\n" + MARKER)
+
+
+def test_english_correction_after_non_latin_reply():
+    for correction in ("Please answer in English.", "English?"):
+        msgs = [
+            HumanMessage("如何使用"),
+            AIMessage("下面是使用方法。"),
+            AIMessage("", tool_calls=[{"name": "search", "args": {}, "id": "call-1"}]),
+            HumanMessage(correction),
+        ]
+        out = add_language_note(msgs)
+        assert out[-1].content.startswith(correction)
+        assert (
+            "starting with the bold first sentence, in the language of this user message"
+            in out[-1].content
+        )
+        assert msgs[-1].content == correction
+
+
+def test_ordinary_english_after_english_reply():
+    msgs = [
+        AIMessage("Here is how to use it."),
+        HumanMessage("Can you show an example?"),
+    ]
+    assert add_language_note(msgs) is msgs
+
+
+def test_code_only_turn_inherits_language_from_latest_user_prose():
+    code = "from langgraph.graph import StateGraph"
+    for prose, language in (
+        ("请解释一下这个例子。", "Chinese"),
+        ("¿Cómo se usa este ejemplo?", None),
+    ):
+        msgs = [
+            HumanMessage("请用中文回答。"),
+            HumanMessage(prose),
+            HumanMessage("`graph.invoke()`"),
+            HumanMessage(code),
+        ]
+        out = add_language_note(msgs)
+        assert out[-1].content.startswith(code)
+        assert "earlier user message containing prose" in out[-1].content
+        if language:
+            assert language in out[-1].content
+        else:
+            assert "Chinese" not in out[-1].content
+            assert "English" not in out[-1].content
+
+
+def test_code_only_first_turn_defaults_to_english():
+    code = "```python\nprint('中文')\n``` `пример` https://example.com/日本語 --- Note: 中文页面"
+    out = add_language_note([HumanMessage(code)])
+    assert out[-1].content.startswith(code)
+    assert "starting with the bold first sentence, in English" in out[-1].content
