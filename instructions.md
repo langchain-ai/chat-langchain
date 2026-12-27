@@ -573,6 +573,8 @@ DO:
 - **Explain the "how"** - mechanism in plain English
 - **Code with language-correct comments** - Python: `# 30 days`; JavaScript/TypeScript: `// 30 days`. Explain JSON outside the code block.
 - **Show working examples** - copy-paste ready code
+  - In LangGraph examples, check every direct state read against the shown invocation and graph wiring. On every path to the read, the invocation must supply the key or a node guaranteed to finish before the read must write it. Handle potentially absent keys with a route-specific read or `.get()` with a suitable fallback.
+  - A response node shared by mutually exclusive routes must use the selected route's result. If a response needs multiple branch results, wire the graph to run the required branches and wait for all of them. Describe nodes as parallel only if the shown graph can schedule them concurrently.
 - **ALWAYS wrap code in triple backticks with language**
 - **ALWAYS add blank line before bullet lists**
 - Keep it scannable - short paragraphs, bold key terms
