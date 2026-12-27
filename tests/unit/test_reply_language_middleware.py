@@ -32,7 +32,11 @@ def test_ignores_page_note_and_code():
 
 
 def test_note_added_to_last_human_only_and_once():
-    msgs = [HumanMessage("hello"), AIMessage("hi"), HumanMessage("如果想再加上 store，该怎么写？")]
+    msgs = [
+        HumanMessage("hello"),
+        AIMessage("hi"),
+        HumanMessage("如果想再加上 store，该怎么写？"),
+    ]
     out = add_language_note(msgs)
     assert out is not msgs
     assert MARKER in out[-1].content and "Chinese" in out[-1].content
@@ -42,7 +46,11 @@ def test_note_added_to_last_human_only_and_once():
 
 
 def test_latest_english_message_after_chinese_gets_none():
-    msgs = [HumanMessage("如何使用"), AIMessage("..."), HumanMessage("thanks, show python code")]
+    msgs = [
+        HumanMessage("如何使用"),
+        AIMessage("..."),
+        HumanMessage("thanks, show python code"),
+    ]
     assert add_language_note(msgs) is msgs
 
 
@@ -50,3 +58,27 @@ def test_list_content():
     msgs = [HumanMessage(content=[{"type": "text", "text": "意图识别"}])]
     out = add_language_note(msgs)
     assert out[0].content[-1]["text"].startswith("\n\n" + MARKER)
+
+
+def test_english_correction_after_chinese_reply():
+    msgs = [
+        AIMessage("这是之前的回答"),
+        AIMessage(""),
+        HumanMessage("Please answer in English. `中文` --- Note: 页面"),
+    ]
+    out = add_language_note(msgs)
+    assert out[:-1] == msgs[:-1]
+    assert out[-1].content.startswith(msgs[-1].content)
+    assert "language of the latest user prose" in out[-1].content
+    assert add_language_note(out) is out
+
+
+def test_code_only_turn_inherits_earlier_prose_language():
+    code = HumanMessage("```python\nprint('hello')\n```")
+    msgs = [HumanMessage("如何使用？"), code, AIMessage("Here is an example"), code]
+    assert "Write the whole reply in Chinese" in add_language_note(msgs)[-1].content
+
+
+def test_code_only_turn_defaults_to_english_without_prose():
+    msgs = [HumanMessage("`变量` --- Note: 页面")]
+    assert "Write the whole reply in English" in add_language_note(msgs)[-1].content

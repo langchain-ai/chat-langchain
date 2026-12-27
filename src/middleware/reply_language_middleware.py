@@ -13,24 +13,33 @@ the static system prompt, so prompt caching is unaffected.
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Awaitable, Callable
 
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage
 
 # Checked in order: kana before CJK so Japanese with kanji reads as Japanese.
 _SCRIPTS = [
     ("Japanese", re.compile(r"[\u3040-\u30ff]")),
     ("Korean", re.compile(r"[\uac00-\ud7af]")),
     ("Chinese", re.compile(r"[\u4e00-\u9fff]")),
-    ("the Arabic-script language the user wrote in (Arabic, Persian, Urdu...)", re.compile(r"[\u0600-\u06ff]")),
-    ("the Cyrillic-script language the user wrote in (Russian, Ukrainian...)", re.compile(r"[\u0400-\u04ff]")),
+    (
+        "the Arabic-script language the user wrote in (Arabic, Persian, Urdu...)",
+        re.compile(r"[\u0600-\u06ff]"),
+    ),
+    (
+        "the Cyrillic-script language the user wrote in (Russian, Ukrainian...)",
+        re.compile(r"[\u0400-\u04ff]"),
+    ),
     ("Hindi", re.compile(r"[\u0900-\u097f]")),
     ("Thai", re.compile(r"[\u0e00-\u0e7f]")),
 ]
 _NOTE_SPLIT = re.compile(r"\s---\s")
 _CODE = re.compile(r"```.*?```|`[^`]*`|https?://\S+", re.S)
-_UNIT = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]|[^\W\d_\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]+")
+_UNIT = re.compile(
+    r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]|[^\W\d_\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]+"
+)
 MARKER = "[Reply language:"
 
 
@@ -39,14 +48,29 @@ def _text(content) -> str:
         return content
     if isinstance(content, list):
         return " ".join(
-            b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"
+            b.get("text", "")
+            for b in content
+            if isinstance(b, dict) and b.get("type") == "text"
         )
     return ""
 
 
+def _prose(text: str) -> str:
+    return _CODE.sub(" ", _NOTE_SPLIT.split(text, maxsplit=1)[0])
+
+
+def _message_texts(messages: list, message_type: type):
+    return (
+        text
+        for message in reversed(messages)
+        if isinstance(message, message_type)
+        and (text := _text(message.content)).strip()
+    )
+
+
 def detect_reply_language(text: str) -> str | None:
     """Return a language name when the message is mainly in a non-Latin script."""
-    body = _CODE.sub(" ", _NOTE_SPLIT.split(text)[0])
+    body = _prose(text)
     units = _UNIT.findall(body)
     if not units:
         return None
@@ -65,6 +89,28 @@ def _note(language: str) -> str:
     )
 
 
+def _fallback_note(text: str, previous: list) -> str:
+    prose = _prose(text).strip()
+    if not prose and "`" in _NOTE_SPLIT.split(text, maxsplit=1)[0]:
+        language = "English"
+        for earlier in _message_texts(previous, HumanMessage):
+            if _UNIT.search(_prose(earlier)):
+                language = (
+                    detect_reply_language(earlier)
+                    or "the language of the most recent user message containing prose"
+                )
+                break
+        return f"\n\n{MARKER} Write the whole reply in {language}.]"
+    letters = [char for char in prose if char.isalpha()]
+    if letters and all(
+        unicodedata.name(char, "").startswith("LATIN ") for char in letters
+    ):
+        reply = next(_message_texts(previous, AIMessage), "")
+        if detect_reply_language(reply):
+            return f"\n\n{MARKER} Write the whole reply in the language of the latest user prose.]"
+    return ""
+
+
 def add_language_note(messages: list) -> list:
     """Return messages with the note appended to the last user message, if needed."""
     for i in range(len(messages) - 1, -1, -1):
@@ -75,13 +121,14 @@ def add_language_note(messages: list) -> list:
         if MARKER in text:
             return messages
         language = detect_reply_language(text)
-        if not language:
+        note = _note(language) if language else _fallback_note(text, messages[:i])
+        if not note:
             return messages
         content = msg.content
         if isinstance(content, str):
-            content = content + _note(language)
+            content = content + note
         else:
-            content = list(content) + [{"type": "text", "text": _note(language)}]
+            content = list(content) + [{"type": "text", "text": note}]
         out = list(messages)
         out[i] = msg.model_copy(update={"content": content})
         return out
@@ -89,13 +136,14 @@ def add_language_note(messages: list) -> list:
 
 
 class ReplyLanguageMiddleware(AgentMiddleware):
-    """Add a per-call reply-language note for non-Latin-script user messages."""
+    """Add a per-call reply-language note when the conversation needs language guidance."""
 
     def wrap_model_call(
         self,
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelResponse:
+        """Pass the reply-language guidance to the model for this call."""
         messages = add_language_note(request.messages)
         if messages is not request.messages:
             request = request.override(messages=messages)
@@ -106,6 +154,7 @@ class ReplyLanguageMiddleware(AgentMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse:
+        """Pass the reply-language guidance to the model for this call."""
         messages = add_language_note(request.messages)
         if messages is not request.messages:
             request = request.override(messages=messages)
