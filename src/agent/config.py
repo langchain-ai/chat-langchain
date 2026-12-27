@@ -254,7 +254,12 @@ def init_retry_fallback_model(model: str) -> Runnable:
     return primary_model.with_fallbacks(fallback_models)
 
 
-summarization_model = init_retry_fallback_model(DEFAULT_MODEL.id)
+summarization_model = init_chat_model(
+    model=MODELS["claude-haiku-4.5"].id,
+    max_tokens=MODEL_MAX_TOKENS,
+    timeout=MODEL_REQUEST_TIMEOUT,
+    max_retries=0,
+) | RunnableLambda(_raise_for_retryable_finish_reason)
 
 # =============================================================================
 # Middleware
