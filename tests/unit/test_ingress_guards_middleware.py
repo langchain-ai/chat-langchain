@@ -84,12 +84,21 @@ def redaction_run(monkeypatch, request):
             root.end_time = end_time or datetime.now(timezone.utc)
             root.metadata.update(extra["metadata"])
 
-        def create_feedback(self, *, run_id, key, score):
+        def read_project(self, *, project_name):
+            return SimpleNamespace(id="project-id")
+
+        def create_feedback(self, *, run_id, trace_id, session_id, key, score):
             if self.fail_feedback:
                 raise RuntimeError("Feedback unavailable")
+            assert run_id == trace_id
+            assert session_id == "project-id"
             self.feedback.append((run_id, key, score))
 
     root.ls_client = Client()
+    monkeypatch.setattr(
+        "src.utils.trace_feedback._worker",
+        SimpleNamespace(submit=lambda fn, *args: fn(*args)),
+    )
     child = (
         SimpleNamespace(metadata={}, parent_run=root)
         if request.param == "linked"

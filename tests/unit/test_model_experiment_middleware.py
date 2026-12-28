@@ -324,13 +324,23 @@ def root_run(monkeypatch, request):
         def __init__(self):
             self.feedback = []
 
-        def create_feedback(self, *, run_id, trace_id, key, score=None, value=None):
+        def read_project(self, *, project_name):
+            return SimpleNamespace(id="project-id")
+
+        def create_feedback(
+            self, *, run_id, trace_id, session_id, key, score=None, value=None
+        ):
+            assert session_id == "project-id"
             # Trace-level feedback must name the root run, or LangSmith
             # treats it as session-level feedback.
             assert run_id == trace_id == root.id
             self.feedback.append((trace_id, key, score if value is None else value))
 
     root.ls_client = Client()
+    monkeypatch.setattr(
+        "src.utils.trace_feedback._worker",
+        SimpleNamespace(submit=lambda fn, *args: fn(*args)),
+    )
     child = (
         SimpleNamespace(metadata={}, parent_run=root)
         if request.param == "linked"
