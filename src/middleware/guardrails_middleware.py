@@ -113,6 +113,7 @@ _UNBOUND_TOOLS = frozenset(
 )
 _SKILL_FILES = (
     "/skills/checkpointer-recipes/SKILL.md",
+    "/skills/human-in-the-loop/SKILL.md",
     "/skills/deep-agents-memory/SKILL.md",
     "/skills/docs-page-explanation/SKILL.md",
     "/skills/langchain-academy/SKILL.md",
