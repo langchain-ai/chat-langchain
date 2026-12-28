@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import os
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
 
 from langchain.agents.middleware.types import (
     AgentMiddleware,
@@ -11,7 +11,13 @@ from langchain.agents.middleware.types import (
     ModelRequest,
     ModelResponse,
 )
+from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.messages import AIMessage
+from langchain_core.runnables.config import (
+    ensure_config,
+    merge_configs,
+    set_config_context,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -21,14 +27,31 @@ RETRYABLE_FINISH_REASONS = {
 }
 
 
-# Wall-clock cap per model attempt. The provider `timeout` is a per-read HTTP
-# timeout, so a stalled stream can hang a run indefinitely. Real Gemini calls
-# on prod (7,812 calls, Nov 17-18 PT) peaked at 14.4s, p99.9 8.8s.
 MODEL_ATTEMPT_DEADLINE = float(os.getenv("MODEL_ATTEMPT_DEADLINE", "45"))
 
 
 class ModelAttemptTimeoutError(Exception):
-    """Raised when one model attempt exceeds the wall-clock deadline."""
+    """Raised when a model attempt exceeds its deadline."""
+
+
+class _AttemptProgress(AsyncCallbackHandler):
+    run_inline = True
+
+    def __init__(self, timeout: asyncio.Timeout, interval: float):
+        self.timeout = timeout
+        self.interval = interval
+        self.loop = asyncio.get_running_loop()
+
+    def _refresh(self) -> None:
+        if not self.timeout.expired():
+            self.timeout.reschedule(self.loop.time() + self.interval)
+
+    async def on_llm_new_token(self, token: Any, **kwargs: Any) -> None:
+        self._refresh()
+
+    async def on_stream_event(self, event: Any, **kwargs: Any) -> None:
+        if event["event"] != "message-start":
+            self._refresh()
 
 
 class MalformedResponseError(Exception):
@@ -85,12 +108,18 @@ class ModelRetryMiddleware(AgentMiddleware):
             try:
                 if self.attempt_deadline:
                     try:
-                        response = await asyncio.wait_for(
-                            handler(request), timeout=self.attempt_deadline
-                        )
-                    except asyncio.TimeoutError as exc:
+                        async with asyncio.timeout(self.attempt_deadline) as timeout:
+                            progress = _AttemptProgress(timeout, self.attempt_deadline)
+                            config = merge_configs(
+                                ensure_config(), {"callbacks": [progress]}
+                            )
+                            with set_config_context(config) as context:
+                                response = await context.run(
+                                    lambda: asyncio.ensure_future(handler(request))
+                                )
+                    except TimeoutError as exc:
                         raise ModelAttemptTimeoutError(
-                            f"Model attempt exceeded {self.attempt_deadline:.0f}s"
+                            f"Model attempt timed out (deadline: {self.attempt_deadline:.0f}s)"
                         ) from exc
                 else:
                     response = await handler(request)
