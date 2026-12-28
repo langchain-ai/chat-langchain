@@ -46,8 +46,15 @@ class TestToolGuard(unittest.IsolatedAsyncioTestCase):
         handler.assert_not_called()
 
     async def test_only_allows_model_issued_reads_of_shipped_skills(self):
+        for skill in (
+            "/skills/checkpointer-recipes/SKILL.md",
+            "/skills/human-in-the-loop/SKILL.md",
+        ):
+            with self.subTest(skill=skill):
+                await self._check_skill_read(skill)
+
+    async def _check_skill_read(self, skill):
         mw = _mw()
-        skill = "/skills/checkpointer-recipes/SKILL.md"
         mw._remember_tool_calls(
             AIMessage(
                 content="",
