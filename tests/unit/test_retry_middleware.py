@@ -268,17 +268,27 @@ def test_stalled_attempt_hits_deadline_without_retrying():
     assert cancelled == [True]
 
 
-def test_stalled_primary_advances_to_fallback_after_one_deadline():
+@pytest.mark.parametrize("chunks_before_stall", [0, 1])
+def test_stalled_primary_advances_to_fallback_after_one_deadline(chunks_before_stall):
     from langchain_core.language_models.fake_chat_models import FakeListChatModel
 
     from src.middleware.model_fallback_middleware import (
         RepairingModelFallbackMiddleware,
     )
 
-    primary = FakeListChatModel(responses=["Primary"])
-    fallback_model = FakeListChatModel(responses=["Fallback answer"])
+    class StallingModel(FakeListChatModel):
+        async def _astream(self, *args, **kwargs):
+            async for chunk in super()._astream(*args, **kwargs):
+                if not chunks_before_stall:
+                    break
+                yield chunk
+                break
+            await asyncio.sleep(10)
+
+    primary = StallingModel(responses=["Primary"])
+    fallback_model = FakeListChatModel(responses=["Answer"], sleep=0.04)
     fallback = RepairingModelFallbackMiddleware(fallback_model)
-    retry = ModelRetryMiddleware(initial_delay=0, attempt_deadline=0.05)
+    retry = ModelRetryMiddleware(initial_delay=0, attempt_deadline=0.15)
     chain = _chain_async_model_call_handlers(
         [fallback.awrap_model_call, retry.awrap_model_call]
     )
@@ -287,14 +297,12 @@ def test_stalled_primary_advances_to_fallback_after_one_deadline():
 
     async def handler(request):
         calls.append(request.model)
-        if request.model is primary:
-            await asyncio.sleep(10)
-        message = await request.model.ainvoke(request.messages)
+        message = await request.model.ainvoke(request.messages, stream=True)
         return ModelResponse(result=[message])
 
     result = asyncio.run(chain(request, handler))
 
-    assert result.model_response.result[-1].content == "Fallback answer"
+    assert result.model_response.result[-1].content == "Answer"
     assert calls == [primary, fallback_model]
 
 
