@@ -21,6 +21,8 @@ import langsmith as ls
 from langchain.agents.middleware import AgentMiddleware, AgentState
 from langgraph.runtime import Runtime
 
+from src.utils.trace_feedback import send_trace_feedback
+
 #: Upper bound on user-provided text, matching the previous ``MAX_MESSAGE_CHARS``.
 MAX_MESSAGE_CHARS = 50_000
 
@@ -94,8 +96,8 @@ class IngressGuardsMiddleware(AgentMiddleware):
                 run_tree.metadata["secret_redacted"] = True
                 # Some SDK versions retain parent IDs without parent objects.
                 if run_tree.parent_run_id is not None:
-                    run_tree.client.create_feedback(
-                        run_id=run_tree.trace_id, key="secret_redacted", score=1
+                    send_trace_feedback(
+                        run_tree, [{"key": "secret_redacted", "score": 1}]
                     )
         except Exception:
             pass

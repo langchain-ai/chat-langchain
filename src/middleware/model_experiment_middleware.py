@@ -67,6 +67,7 @@ from src.middleware.model_fallback_middleware import (
     ModelFallbackState,
     RepairingModelFallbackMiddleware,
 )
+from src.utils.trace_feedback import send_trace_feedback
 
 logger = logging.getLogger(__name__)
 
@@ -180,8 +181,7 @@ def _tag_root_run(
 ) -> None:
     """Log ``metadata`` and ``scores`` as feedback on the current trace.
 
-    Never fails the turn. Passing ``trace_id`` batches the feedback in the
-    background instead of blocking on a request.
+    Never fails the turn, and sends the feedback in the background.
     """
     try:
         run_tree = ls.get_current_run_tree()
@@ -190,20 +190,14 @@ def _tag_root_run(
         while run_tree.parent_run is not None:
             run_tree = run_tree.parent_run
         run_tree.metadata.update(metadata)
-        client, trace_id = run_tree.client, run_tree.trace_id
-        for key, value in metadata.items():
-            if isinstance(value, bool):
-                client.create_feedback(
-                    run_id=trace_id, trace_id=trace_id, key=key, score=int(value)
-                )
-            else:
-                client.create_feedback(
-                    run_id=trace_id, trace_id=trace_id, key=key, value=value
-                )
-        for key, score in (scores or {}).items():
-            client.create_feedback(
-                run_id=trace_id, trace_id=trace_id, key=key, score=score
-            )
+        feedback: list[dict[str, Any]] = [
+            {"key": key, "score": int(value)}
+            if isinstance(value, bool)
+            else {"key": key, "value": value}
+            for key, value in metadata.items()
+        ]
+        feedback += [{"key": k, "score": score} for k, score in (scores or {}).items()]
+        send_trace_feedback(run_tree, feedback)
     except Exception:
         logger.debug("Could not tag the root run with %s", metadata, exc_info=True)
 
