@@ -30,6 +30,17 @@ _SCRIPTS = [
 ]
 _NOTE_SPLIT = re.compile(r"\s---\s")
 _CODE = re.compile(r"```.*?```|`[^`]*`|https?://\S+", re.S)
+_OUTPUT_LINE = re.compile(
+    r'^\s*(?:\+\s|Traceback\b|File ["\']|所在位置\s|at\s+\S+|'
+    r"(?:[\w.]*(?:Error|Exception)|CategoryInfo|FullyQualifiedErrorId|错误|异常)\s*[:：])",
+    re.I,
+)
+_OUTPUT_HEADER = re.compile(r"^\s*[a-zA-Z][\w.-]*\s*[:：]\s+")
+_POWERSHELL_DIAGNOSTIC = re.compile(
+    r"^[^\r\n]+\r?\n(?=[ \t]*\+[ \t]+CategoryInfo[ \t]*:[^\r\n]*\r?\n"
+    r"[ \t]*\+[ \t]+FullyQualifiedErrorId[ \t]*:)",
+    re.I | re.M,
+)
 _UNIT = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]|[^\W\d_\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]+")
 MARKER = "[Reply language:"
 
@@ -47,8 +58,20 @@ def _text(content) -> str:
 def detect_reply_language(text: str) -> str | None:
     """Return a language name when the message is mainly in a non-Latin script."""
     body = _CODE.sub(" ", _NOTE_SPLIT.split(text)[0])
-    units = _UNIT.findall(body)
-    if not units:
+    lines = _POWERSHELL_DIAGNOSTIC.sub("", body).splitlines()
+    prose = []
+    for index, line in enumerate(lines):
+        if _OUTPUT_LINE.match(line):
+            continue
+        if (
+            _OUTPUT_HEADER.match(line)
+            and index + 1 < len(lines)
+            and _OUTPUT_LINE.match(lines[index + 1])
+        ):
+            continue
+        prose.append(line)
+    units = _UNIT.findall("\n".join(prose))
+    if len(units) < 2:
         return None
     total = len(units)
     for name, pattern in _SCRIPTS:
