@@ -59,11 +59,24 @@ def test_ignores_unfenced_powershell_error():
 + ~~~~~~
     + CategoryInfo          : ObjectNotFound: (python:String) [], CommandNotFoundException
     + FullyQualifiedErrorId : CommandNotFoundException"""
-    question = f"Why does this command fail? I get this error:\n{output}"
-    assert detect_reply_language(output) is None
-    assert detect_reply_language(question) is None
-    messages = [HumanMessage(question)]
-    assert add_language_note(messages) is messages
+    parser_error = """表达式或语句中包含意外的标记“header”。
+    + CategoryInfo          : ParserError: (:) [], ParentContainsErrorRecordException
+    + FullyQualifiedErrorId : UnexpectedToken"""
+    for lead_in, diagnostic in (
+        ("Why does this command fail? I get this error:\n", output),
+        ("it's giving me this error:\n\n", parser_error),
+    ):
+        question = lead_in + diagnostic
+        assert detect_reply_language(diagnostic) is None
+        assert detect_reply_language(question) is None
+        messages = [HumanMessage(question)]
+        assert add_language_note(messages) is messages
+
+    assert detect_reply_language(f"是\n{parser_error}") is None
+    assert (
+        detect_reply_language(f"{parser_error}\n\n如果想再加上 store，该怎么写？")
+        == "Chinese"
+    )
 
 
 def test_detects_chinese_prose_with_code_and_diagnostics():
