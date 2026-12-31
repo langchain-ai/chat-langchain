@@ -762,3 +762,22 @@ async def test_component_markup_outside_full_page_translations_is_unchanged(
         None,
     )
     assert result is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keep_page", [False, True])
+async def test_final_docs_deduplicate_pages_across_text_blocks(keep_page):
+    body = f"See [setup]({GOOD}#setup).\n- [Configuration]({GOOD}#config)"
+    other = "https://docs.langchain.com/other"
+    heading = "### Relevant docs:\n\n"
+    tail = f"{heading}- [Setup]({GOOD}#details)\n"
+    if keep_page:
+        tail += f"- [Other]({other})\n- [More]({other}#more)"
+    with patch(TARGET, AsyncMock(return_value=[])):
+        result = await LinkValidationMiddleware().aafter_model(
+            {"messages": [AIMessage(content=[body, tail])]}, None
+        )
+    assert result["messages"][0].content == [
+        body,
+        f"{heading}- [Other]({other})\n" if keep_page else "",
+    ]
