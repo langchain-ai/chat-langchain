@@ -19,6 +19,7 @@ from src.middleware.link_validation_middleware import LinkValidationMiddleware
 from src.middleware.reply_language_middleware import ReplyLanguageMiddleware
 from src.middleware.search_result_trim_middleware import SearchResultTrimMiddleware
 from src.middleware.summarization_middleware import CustomSummarizationMiddleware
+from src.middleware.support_portal_middleware import SupportPortalMiddleware
 from src.middleware.tool_name_repair_middleware import ToolNameRepairMiddleware
 from src.prompts.context_summary_prompt import context_summary_prompt
 from src.tools.integration_tools import read_integration_page
@@ -66,6 +67,7 @@ docs_agent_middleware = [
     # Short non-Latin-script questions with English terms got English replies
     # despite the prompt rule; name the reply language per model call.
     ReplyLanguageMiddleware(),
+    SupportPortalMiddleware(),
     ToolNameRepairMiddleware(),
     # Runs the pinned arm's primary model, then its fallback chain.
     model_fallback_middleware,
