@@ -39,7 +39,7 @@ _CODE = re.compile(
 )
 _CODE_OR_LINK = re.compile(rf"(?:{_CODE.pattern})|(?:{_LINK.pattern})", _CODE.flags)
 _DOCS_HEADING = re.compile(
-    r"^[ \t]*(?:\*\*Relevant docs:?\*\*:?|Relevant docs:?)"
+    r"^[ \t]*(?:#{1,6}[ \t]+)?(?:\*\*Relevant docs:?\*\*:?|Relevant docs:?)"
     r"[ \t]*\r?(?:\n|$)",
     re.IGNORECASE | re.MULTILINE,
 )
@@ -368,6 +368,54 @@ def _remove_empty_docs_heading(text: str) -> str:
     return "".join(segment for _, segment in segments)
 
 
+def _deduplicate_docs(texts: list[str]) -> list[str]:
+    text = "\n".join(texts)
+    masked = "".join(
+        re.sub(r"[^\r\n]", "x", segment) if code else segment
+        for code, segment in _segments(text)
+    )
+    headings = list(_DOCS_HEADING.finditer(masked))
+    if not headings:
+        return texts
+    heading = headings[-1]
+    seen = {
+        _url(link).partition("#")[0]
+        for link in _LINK.finditer(masked[: heading.start()])
+    }
+    removals = []
+    offset = heading.end()
+    kept = False
+    for line in masked[offset:].splitlines(keepends=True):
+        if line.strip():
+            item = _LIST_ITEM.fullmatch(line)
+            pages = {
+                _url(link).partition("#")[0]
+                for link in _LINK.finditer(item[1] if item else "")
+            }
+            if not pages:
+                return texts
+            if pages <= seen:
+                removals.append((offset, offset + len(line)))
+            else:
+                seen.update(pages)
+                kept = True
+        offset += len(line)
+    if not removals:
+        return texts
+    if not kept:
+        removals = [(len(text[: heading.start()].rstrip()), len(text))]
+    updated = []
+    offset = 0
+    for original in texts:
+        block = original
+        for start, end in reversed(removals):
+            if start < offset + len(original) and end > offset:
+                block = block[: max(0, start - offset)] + block[end - offset :]
+        updated.append(block)
+        offset += len(original) + 1
+    return updated
+
+
 def _remove_invalid_prose(text: str, invalid: set[str]) -> str:
     """Remove rejected destinations while keeping descriptive prose."""
     lines = []
@@ -475,23 +523,25 @@ class LinkValidationMiddleware(AgentMiddleware):
                 "Final-answer link validation failed; preserving unchecked links",
                 exc_info=True,
             )
-        if not invalid and not fixes and canonical_texts == texts:
-            return None
 
         def rewrite(canonical: str) -> str:
             if invalid:
                 canonical = _remove_invalid(canonical, invalid)
             return _replace_urls(canonical, fixes) if fixes else canonical
 
+        rewritten = _deduplicate_docs([rewrite(text) for text in canonical_texts])
+        if rewritten == texts:
+            return None
+
         updated: str | list[str | dict]
         if isinstance(content, str):
-            updated = rewrite(canonical_texts[0])
+            updated = rewritten[0]
         else:
-            prepared = iter(canonical_texts)
+            prepared = iter(rewritten)
             updated = [
-                rewrite(next(prepared))
+                next(prepared)
                 if isinstance(block, str)
-                else {**block, "text": rewrite(next(prepared))}
+                else {**block, "text": next(prepared)}
                 if isinstance(block, dict)
                 and block.get("type") == "text"
                 and isinstance(block.get("text"), str)
